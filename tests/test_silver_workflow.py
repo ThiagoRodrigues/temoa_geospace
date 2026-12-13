@@ -31,6 +31,51 @@ def test_gasoline_basemap_stage_follows_both_inputs() -> None:
     assert positions["basemaps"] < positions["gasoline_basemap"]
 
 
+def test_blocked_atlite_stops_workflow_before_any_stage(monkeypatch) -> None:
+    from geocanoe.execution import silver
+
+    def blocked(name):
+        assert name == "atlite"
+        raise ImportError("DLL load failed: An Application Control policy has blocked this file.")
+
+    monkeypatch.setattr(silver.importlib, "import_module", blocked)
+    executed = []
+    definition = SilverWorkflowDefinition(
+        stage_order=("first", "renewables_atlite"),
+        stage_modules={},
+        dependencies={"first": (), "renewables_atlite": ("first",)},
+        external_dependencies={},
+        executors={
+            stage: FunctionExecutor(lambda config: executed.append(stage))
+            for stage in ("first", "renewables_atlite")
+        },
+    )
+    config = _config()
+    config.renewables_enabled = True
+    state = SilverWorkflowState.empty()
+    with pytest.raises(ImportError, match="preflight.*Application Control") as error:
+        run_silver_workflow(config=config, definition=definition, state=state)
+    assert isinstance(error.value.__cause__, ImportError)
+    assert executed == []
+    assert not state.completed_stages
+
+
+@pytest.mark.parametrize("enabled,stages", [(False, ("renewables_atlite",)), (True, ("basemaps",))])
+def test_atlite_preflight_skips_unselected_or_disabled_renewables(monkeypatch, enabled, stages):
+    from geocanoe.execution import silver
+
+    def unexpected(name):
+        pytest.fail(f"Unexpected dependency import: {name}")
+
+    monkeypatch.setattr(silver.importlib, "import_module", unexpected)
+    silver.validate_runtime_dependencies(SimpleNamespace(renewables_enabled=enabled), stages)
+
+
+def test_basemaps_follow_nrn_road_preparation() -> None:
+    assert SILVER_STAGE_DEPENDENCIES["basemaps"] == ("roads",)
+    assert SILVER_STAGE_ORDER.index("roads") < SILVER_STAGE_ORDER.index("basemaps")
+
+
 def test_aboriginal_lands_stage_follows_basemaps() -> None:
     positions = {stage: index for index, stage in enumerate(SILVER_STAGE_ORDER)}
 
@@ -220,3 +265,68 @@ def test_workflow_definition_rejects_missing_script(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError, match="missing.py"):
         validate_workflow_definition(definition)
+
+
+def test_existing_renewable_basemaps_validate_profile_and_geometry(tmp_path):
+    import geopandas as gpd
+    from shapely.geometry import box
+    from geocanoe.execution.silver import validate_existing_renewable_basemaps
+
+    config = SimpleNamespace(
+        study_area=SimpleNamespace(label="sample", provinces=["ON"]),
+        basemaps=SimpleNamespace(
+            geographic_resolutions_deg=[],
+            projected_resolutions_km=[25],
+            keep_method="centroid",
+        ),
+    )
+    path = tmp_path / "sample_basemap_25km_centroid.gpkg"
+    frame = gpd.GeoDataFrame(
+        {
+            "region": ["R0"],
+            "study_area": ["sample"],
+            "province_codes": ["ON"],
+            "grid_type": ["projected"],
+            "keep_method": ["centroid"],
+            "resolution_km": [25],
+        },
+        geometry=[box(0, 0, 25000, 25000)],
+        crs=3347,
+    )
+    frame.to_file(path, layer="regions")
+    assert validate_existing_renewable_basemaps(config, tmp_path) == [path]
+    config.study_area.provinces = ["BC"]
+    with pytest.raises(ValueError, match="province_codes"):
+        validate_existing_renewable_basemaps(config, tmp_path)
+    config.study_area.provinces = ["ON"]
+    frame["region"] = None
+    frame.to_file(path, layer="regions")
+    with pytest.raises(ValueError, match="regions/resolution"):
+        validate_existing_renewable_basemaps(config, tmp_path)
+
+
+def test_resume_option_is_explicit():
+    from geocanoe.execution.silver import parse_args
+
+    assert not parse_args([]).reuse_existing_basemaps
+    assert parse_args(
+        ["--stages", "renewables_atlite", "--reuse-existing-basemaps"]
+    ).reuse_existing_basemaps
+
+
+def test_retired_legacy_inputs_are_not_registered():
+    from geocanoe.execution import silver
+
+    assert "legacy_inputs" not in silver.STAGE_MODULE_NAMES
+    assert "legacy_inputs" not in silver.SILVER_STAGE_ORDER
+    assert "legacy_inputs" not in silver.SILVER_STAGE_DEPENDENCIES
+    assert "legacy_inputs" not in silver.EXTERNAL_INPUT_DEPENDENCIES
+
+
+def test_atb_subset_is_registered_before_renewable_conversion():
+    from geocanoe.execution import silver
+    modules = silver.import_stage_modules(silver.STAGE_MODULE_NAMES)
+    executors = silver.build_stage_executors(modules)
+    assert silver.SILVER_STAGE_ORDER.index('atb_subset') < silver.SILVER_STAGE_ORDER.index('renewables_atlite')
+    assert 'atb_subset' in silver.SILVER_STAGE_DEPENDENCIES['renewables_atlite']
+    assert executors['atb_subset'].callable is modules['atb_subset'].run_atb_subset_build

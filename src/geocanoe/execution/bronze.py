@@ -9,6 +9,10 @@ every later stage depends on: Statistics Canada basemap and dissemination-area
 boundaries, Census population data, Aboriginal Lands boundaries, National Road
 Network GeoPackages, National Hydro Network hydrography, large-facility
 emissions data, and an acquired CanCO2 unified-storage release.
+Other registered stages acquire renewable siting/weather, ATB and economic
+evidence, import conventional fuel-price captures, and verify the manually
+supplied GEM pipeline package. ``STAGE_MODULE_NAMES`` and
+``BRONZE_STAGE_ORDER`` are the authoritative dispatch inventory.
 The gasoline-demand stage acquires provincial and territorial motor-fuel sales
 and population-centre boundaries while reusing dissemination-area population
 from the independent residential stage.
@@ -34,6 +38,10 @@ data_files/raw/
 
 Notes
 -----
+ERA5 renewable weather is registered as ``era5_renewables``. It verifies local
+caches and writes a request plan by default; ``--era5-download`` enables bounded
+sequential acquisition using an explicit geographic extent in configuration.
+
 The bronze layer does not build any silver or gold product. Preprocessing
 these raw inputs into standardized intermediate products is a downstream
 silver-layer transformation handled by ``geocanoe.execution.silver``.
@@ -65,25 +73,43 @@ DATA_FILES = PROJECT_ROOT / "data_files"
 # =============================================================================
 
 STAGE_MODULE_NAMES: dict[str, str] = {
+    "gem_pipelines": "geocanoe.acquisition.gem_pipelines",
     "basemaps": "geocanoe.acquisition.basemaps",
     "residential": "geocanoe.acquisition.residential",
     "gasoline_demand": "geocanoe.acquisition.gasoline_demand",
+    "fuel_supply": "geocanoe.acquisition.fuel_supply",
     "aboriginal_lands": "geocanoe.acquisition.aboriginal_lands",
     "nrn": "geocanoe.acquisition.nrn",
     "nhn": "geocanoe.acquisition.nhn",
     "emissions": "geocanoe.acquisition.emissions",
     "co2_storage": "geocanoe.acquisition.co2_storage",
+    "era5_renewables": "geocanoe.acquisition.era5_renewables",
+    "atb": "geocanoe.acquisition.atb",
+    "economics": "geocanoe.acquisition.economics",
+    "land_cover": "geocanoe.acquisition.land_cover",
+    "protected_areas": "geocanoe.acquisition.protected_areas",
+    "wind_turbines": "geocanoe.acquisition.wind_turbines",
+    "solar_facilities": "geocanoe.acquisition.solar_facilities",
 }
 
 BRONZE_STAGE_ORDER = (
+    "gem_pipelines",
+    "land_cover",
+    "protected_areas",
+    "wind_turbines",
+    "solar_facilities",
     "basemaps",
     "residential",
     "gasoline_demand",
+    "fuel_supply",
     "aboriginal_lands",
     "nrn",
     "nhn",
     "emissions",
     "co2_storage",
+    "era5_renewables",
+    "atb",
+    "economics",
 )
 
 
@@ -137,6 +163,12 @@ class BronzeStageOptions:
     keep_nhn_archive: bool = False
     co2_source_gpkg: Path | None = None
     co2_source_repo: Path | None = None
+    economics_config: Path | None = None
+    fuel_supply_config: Path | None = None
+    atb_config: Path | None = None
+    era5_config: Path | None = None
+    era5_download: bool = False
+    era5_max_new_requests: int | None = None
 
 
 # =============================================================================
@@ -256,6 +288,9 @@ def execute_bronze_stage(
         If ``stage_name`` is not a recognized bronze stage.
     """
 
+    if stage_name == "gem_pipelines":
+        return module.acquire_gem_pipelines()
+
     if stage_name == "basemaps":
         kwargs: dict[str, object] = {"overwrite": options.overwrite}
         if options.raw_basemap_dir is not None:
@@ -306,6 +341,34 @@ def execute_bronze_stage(
             source_gpkg=options.co2_source_gpkg,
             source_repo=options.co2_source_repo,
             overwrite=options.overwrite,
+        )
+
+    if stage_name == "economics":
+        return module.acquire_economics(options.economics_config)
+
+    if stage_name == "fuel_supply":
+        return module.acquire_fuel_supply(options.fuel_supply_config)
+
+    if stage_name == "land_cover":
+        return module.acquire_land_cover()
+
+    if stage_name == "protected_areas":
+        return module.acquire_protected_areas()
+
+    if stage_name == "wind_turbines":
+        return module.acquire_wind_turbines()
+
+    if stage_name == "solar_facilities":
+        return module.acquire_solar_facilities()
+
+    if stage_name == "atb":
+        return module.acquire_atb(options.atb_config)
+
+    if stage_name == "era5_renewables":
+        return module.acquire_era5_renewables(
+            options.era5_config,
+            allow_download=options.era5_download,
+            max_new_requests=options.era5_max_new_requests,
         )
 
     raise ValueError(f"Unknown bronze stage: {stage_name!r}")
@@ -518,6 +581,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="CanCO2 repository root for the co2_storage stage.",
     )
+    parser.add_argument(
+        "--era5-config",
+        type=Path,
+        help="ERA5 TOML config; defaults to config/era5/canada.toml.",
+    )
+    parser.add_argument(
+        "--era5-download",
+        action="store_true",
+        help="Allow missing ERA5 downloads; default only plans and verifies local caches.",
+    )
+    parser.add_argument(
+        "--era5-max-new-requests",
+        type=int,
+        help="Optional cap on new ERA5 data requests; default acquires all missing.",
+    )
+    parser.add_argument("--economics-config", type=Path, help="Economic source acquisition TOML.")
+    parser.add_argument("--fuel-supply-config", type=Path, help="Pinned EIA fuel source TOML.")
+    parser.add_argument(
+        "--atb-config",
+        type=Path,
+        help="ATB acquisition config; defaults to config/atb/electricity_2025.toml.",
+    )
     return parser.parse_args(argv)
 
 
@@ -545,6 +630,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         keep_nhn_archive=args.keep_nhn_archive,
         co2_source_gpkg=args.co2_source_gpkg,
         co2_source_repo=args.co2_source_repo,
+        economics_config=args.economics_config,
+        fuel_supply_config=args.fuel_supply_config,
+        atb_config=args.atb_config,
+        era5_config=args.era5_config,
+        era5_download=args.era5_download,
+        era5_max_new_requests=args.era5_max_new_requests,
     )
     run_bronze_workflow(
         stages,

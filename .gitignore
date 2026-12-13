@@ -5,10 +5,23 @@
 # -----------------------
 
 .venv/
+.venv-docs/
+site/
 **pycache**/
 *.pyc
 *.pyo
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tmp/
+
+# Local research presentation assets and working notes.
+/SPM Research Update/
+
+# Local experiment bundles; retain the folder's usage notes.
+config/temoav4/experiments/*
+!config/temoav4/experiments/README.md
 
 # -----------------------
 
@@ -32,7 +45,19 @@
 # Processed data
 
 # -----------------------
-data_files/raw/
+# Downloaded raw datasets remain local; keep the manually supplied pipeline source.
+data_files/raw/*
+!data_files/raw/existing_natural_gas_pipelines/
+data_files/raw/existing_natural_gas_pipelines/*
+!data_files/raw/existing_natural_gas_pipelines/gem/
+data_files/raw/existing_natural_gas_pipelines/gem/*
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/
+data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/*
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/pipelines.geojson.zip
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/GEM-GGIT-Gas-Pipelines-2026-10.xlsx
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/manifest.json
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/NOTICE.txt
+!data_files/raw/existing_natural_gas_pipelines/gem/2026-10-1fce928e32c1/README.md
 data_files/processed/
 
 # Keep the Silver pipeline-impedance contract while ignoring generated data.
@@ -138,15 +163,39 @@ Thumbs.db
 
 # Study-area build profiles and scenario overlays are generally local,
 # system-boundary and policy-specific configuration. Keep the committed sample
-# templates and canonical baseline scenario available in a clean checkout.
+# canonical baseline/net-zero scenarios in a clean checkout. Run overlays,
+# matrix recipes and batch selections remain local and may vary between studies.
 
 # -----------------------
 
 config/build_profiles/*.toml
 !config/build_profiles/sample_build_profile.toml
+!config/build_profiles/sample_renewables.toml
+!config/build_profiles/canada_renewables.toml
+!config/build_profiles/canada_renewables_t4_gcc.toml
 
-registry/scenarios/*.toml
+registry/scenarios/**/*.toml
 !registry/scenarios/baseline.toml
-!registry/scenarios/sample_scenario.toml
+!registry/scenarios/net_zero.toml
+registry/scenarios/archive/
+
+# Local TEMOA v3 run configurations retained temporarily for v4 migration.
+config/temoa_v3_configs/
+
+# Generated from the tutorial template packaged with the active TEMOA install.
+config/temoav4/config_sample.toml
 
 
+
+# Local solver configurations and active batch selections.
+config/temoav4/**/*.toml
+config/batch_profiles/**/*.toml
+# Local matrix recipes and generated Gold artifact paths; reusable tools are tracked.
+config/scenario_matrices/*.toml
+config/scenario_matrices/*_inventory.json
+
+# Personal automation helpers (email delivery, credentials setup, local tests).
+local_tools/
+
+!registry/scenarios/existing-ng-row.toml
+!registry/scenarios/row-override.toml

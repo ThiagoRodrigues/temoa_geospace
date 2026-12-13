@@ -1,5 +1,14 @@
 # Geospatial-CANOE model workflow
 
+After building Bronze, run `geocanoe-configure` to open the unified Silver, Gold
+and TEMOA interface. Use `--tab gold` or `--tab temoa` to open those modules
+directly. Electricity transmission is off by default because its costs have not
+been validated and its inclusion in the PhD scope remains undecided. The switch
+remains visible in Gold scenario settings. Enable it explicitly there or set
+`transmission_enabled = true` under `[transport_modes]` in a scenario overlay for
+exploratory work. Disabling transmission retains local electricity supply and
+does not rebuild Silver evidence.
+
 This file is the standalone, detailed workflow reference used by developers. It
 intentionally remains under `scripts/` as project documentation; it is not part
 of the importable `src/geocanoe/` package.
@@ -8,6 +17,10 @@ The active implementation now lives under `src/geocanoe/`, while the files under
 `scripts/` are thin command-line entry points. The diagram below therefore shows
 the package-native implementation modules together with the CLI wrappers used to
 launch them.
+
+The diagram emphasizes the spatial and transport path. National renewables,
+ATB/economics and fuel-price stages are documented in the linked domain guides;
+`geocanoe-build-bronze --help` lists all 17 Bronze stages.
 
 ```mermaid
 flowchart TD
@@ -37,6 +50,7 @@ flowchart TD
         A6["nhn.py<br/>National Hydro Network hydrography"]
         A7["emissions.py<br/>2024 large-facility emissions data"]
         A8["co2_storage.py<br/>Acquire selected local CanCO₂ release"]
+        A9["gem_pipelines.py<br/>Verify pinned manual GEM pipeline source"]
     end
 
     BRONZE --> A1
@@ -47,6 +61,7 @@ flowchart TD
     BRONZE --> A6
     BRONZE --> A7
     BRONZE --> A8
+    BRONZE --> A9
 
     subgraph RAW["Raw and controlled inputs"]
         R1["Boundary shapefile<br/>data_files/raw/basemaps/"]
@@ -58,9 +73,10 @@ flowchart TD
         R6["Emissions CSV and GeoJSON<br/>data_files/raw/emissions/"]
         R7["Legacy site CSV for LCOE and electricity attributes"]
         R8["Technology, commodity, efficiency, and transport CSVs"]
-        R9["CANOE/TEMOA SQL schema and baseline SQLite"]
-        R10["Controlled H2 pipeline cost workbook<br/>data_files/models/cost_models/"]
+        R9["Installed TEMOA v4 database schema contract"]
+        R10["Controlled H2 engineering TOML and prepared CSVs<br/>data_files/models/cost_models/"]
         R11["CanCO₂ release family and selection marker<br/>data_files/raw/canco2_storage/"]
+        R12["Pinned GEM source package<br/>data_files/raw/existing_natural_gas_pipelines/"]
     end
 
     A1 --> R1
@@ -71,19 +87,20 @@ flowchart TD
     A6 --> R5
     A7 --> R6
     A8 --> R11
+    A9 --> R12
 
     %% =====================================================================
     %% Silver preprocessing
     %% =====================================================================
 
     subgraph SILVER["Silver preprocessing — geocanoe.execution.silver"]
-        L1["geocanoe.preprocessing.legacy_inputs<br/>Assign province codes"]
         D1["geocanoe.preprocessing.gasoline_demand<br/>Select population-centre proxies and map DAs"]
         D2["geocanoe.preprocessing.gasoline_demand<br/>Allocate provincial gasoline sales"]
         D3["geocanoe.preprocessing.gasoline_demand<br/>Map proxy demand onto every basemap"]
         E1["geocanoe.emissions.facilities<br/>Clean facility emissions"]
-        C1["geocanoe.costs.pipelines.h2.capacity_costs<br/>Normalize H2 pipeline capacity-cost data"]
-        C2["geocanoe.costs.pipelines.h2.cost_models<br/>Fit/select H2 pipeline cost models"]
+        C1["geocanoe.costs.pipelines.h2.capacity_costs<br/>Verify and incorporate prepared H2 observations"]
+        C2["geocanoe.costs.pipelines.h2.cost_models<br/>Fit greenfield and no-ROW curves independently"]
+        ROW1["geocanoe.geospatial.existing_ng_row<br/>Catalog source parts and map shared-boundary evidence"]
         B1["geocanoe.geospatial.basemaps<br/>Build regular study-area grids"]
         A0["geocanoe.geospatial.aboriginal_lands<br/>Build Aboriginal Lands impedance evidence"]
         P0["geocanoe.geospatial.population_impedance<br/>Build population-density impedance evidence"]
@@ -96,7 +113,6 @@ flowchart TD
         M1["geocanoe.geospatial.road_connectivity<br/>Map roads onto graph edges"]
     end
 
-    CFG --> L1
     CFG --> D1
     CFG --> D2
     CFG --> D3
@@ -116,8 +132,6 @@ flowchart TD
     CFG --> N1
     CFG --> M1
 
-    R1 --> L1
-    R7 --> L1
     RG --> D1
     R2 --> D1
     D1 --> D2
@@ -147,6 +161,10 @@ flowchart TD
     BP --> G1
     G1 --> GP["Graph nodes and edges<br/>data_files/processed/graph/"]
     GP --> I1
+    R12 --> ROW1
+    BP --> ROW1
+    GP --> ROW1
+    ROW1 --> ROWP["ROW catalog, edge evidence and manifests<br/>data_files/processed/existing_ng_row/{build-id}/"]
     A0 --> I1
     P0 --> I1
     H2 --> I1
@@ -160,7 +178,6 @@ flowchart TD
     NP --> M1
     M1 --> MP["Road connectivity products<br/>data_files/processed/road_connectivity/"]
 
-    L1 --> LP["Processed legacy inputs<br/>data_files/processed/legacy_inputs/"]
     D2 --> DP["Proxy geometry, DA crosswalk, and allocated demand<br/>data_files/processed/gasoline_demand/{build-id}/"]
     D3 --> DP
     E1 --> EP["Processed emissions<br/>data_files/processed/emissions/"]
@@ -174,7 +191,7 @@ flowchart TD
         S1["Resolve basemap, storage evidence, regional gasoline demand, graph, road layer, and connectivity"]
         S2["Build canonical node and edge regions"]
         S3["Snap and aggregate point inputs"]
-        S4["Rebuild technology, efficiency, cost, capacity, and ETLSegment tables"]
+        S4["Rebuild technology, efficiency, cost, capacity, and EOS cost tables"]
         S5["Validate and export encoded SQLite database"]
     end
 
@@ -188,11 +205,12 @@ flowchart TD
     LP --> S3
     EP --> S3
     CP --> S4
+    ROWP --> S1
     R8 --> S4
     R9 --> S4
 
     S1 --> S2 --> S3 --> S4 --> S5
-    S5 --> DB["CANOE_geospatial_<basemap>_<road_layer>_<method>.sqlite<br/>data_files/processed/schema/"]
+    S5 --> DB["gold_{build-id}_{scenario-id}_{fingerprint}_{barcode}.sqlite<br/>data_files/processed/schema/"]
 
     %% =====================================================================
     %% Model execution
@@ -202,7 +220,7 @@ flowchart TD
         RUN1["run.py<br/>Single-scenario execution"]
         BATCH["batch.py<br/>Ordered batch execution"]
         RUN2["Archive inputs and provenance"]
-        RUN3["temoa/main.py<br/>Solve LP/MILP"]
+        RUN3["Imported TEMOA v4 package<br/>Solve LP/MILP"]
         RUN4["Archive solved database"]
     end
 
@@ -236,7 +254,7 @@ flowchart TD
 
 The root `pyproject.toml` is the canonical installation interface. A normal
 installation provides the complete research environment: GeoCANOE's scientific
-and geospatial stack, the bundled CANOE/TEMOA runtime, and everything required
+and geospatial stack, the installed TEMOA v4 runtime, and everything required
 to execute the Bronze-to-analysis workflow shown above.
 
 ```bash
@@ -253,9 +271,9 @@ python -m pip install -e ".[dev]"
 
 Use the normal installation for research runs and the `dev` installation when
 changing code, running project checks, or working with development notebooks.
-Neither installation requires separately installing the requirement fragments:
-setuptools combines the root and bundled TEMOA dependency files through
-`pyproject.toml`.
+All direct dependencies and optional extras are declared in `pyproject.toml`;
+the requirements files are compatibility installers rather than independent
+dependency sources.
 
 ## CLI entry points
 
@@ -454,7 +472,7 @@ data_files/processed/pipeline_impedance/
 data_files/processed/nrn/
 data_files/processed/road_connectivity/
 data_files/processed/gasoline_demand/
-data_files/processed/legacy_inputs/
+data_files/old_files/legacy_inputs/
 data_files/processed/emissions/
 data_files/processed/costs/
 data_files/processed/schema/

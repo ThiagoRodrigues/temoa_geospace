@@ -23,12 +23,12 @@ Processed geospatial products:
     data_files/processed/gasoline_demand/{build_id}/basemaps/
         *_gasoline_demand.gpkg
 
-Schema and baseline database:
-    data_files/canoe_dataset_schema.sql
-    data_files/CANOE_geospatial.sqlite
+Schema contract:
+    temoa.db_schema/temoa_schema_v4.sql (installed TEMOA package)
+    temoa.extensions.economies_of_scale/tables.sql (installed TEMOA package)
 
 Processed model inputs:
-    data_files/processed/legacy_inputs/sites_full_with_province.csv
+    data_files/old_files/legacy_inputs/sites_full_with_province.csv
     data_files/processed/emissions/co2_large_facilities_2024/
         co2_large_facilities_2024_clean.gpkg
 
@@ -36,26 +36,28 @@ Technology inputs:
     registry/transport_techs.csv
     registry/generation_efficiency.csv
     registry/techs.csv
-    registry/commodities.csv
+    registry/commodities.csv (selected by registry/bronze_registry.yaml)
 
 Processed cost inputs:
     data_files/processed/costs/transport/pipelines/h2_pipeline/
-        h2_pipeline_etlsegment_template.csv
+        h2_pipeline_eos_template.csv
         h2_pipeline_opex_coefficients.csv
 
 Outputs
 -------
 data_files/processed/schema/
-    gold_{BUILD_ID}_{SCENARIO_ID}_{FINGERPRINT}.sqlite
+    gold_{BUILD_ID}_{SCENARIO_ID}_{FINGERPRINT}_{BARCODE}.sqlite
 """
 
 import argparse
-from dataclasses import asdict, dataclass
-from datetime import date
+from dataclasses import asdict, dataclass, replace
 import hashlib
+from importlib import resources
 import json
 import math
 from pathlib import Path
+import secrets
+import sqlite3
 from time import perf_counter
 
 import geopandas as gpd
@@ -71,10 +73,20 @@ from geocanoe.config import (
     print_build_config,
 )
 from geocanoe.paths import find_project_root
+from geocanoe.config.project_config import ExistingNGROWConfig
+from geocanoe.geospatial.existing_ng_row import load_row_edges, attach_row_evidence
+from geocanoe.registry import Registry
 from geocanoe.regions import (
     PROVINCE_NAME_CASEFOLD_TO_CODE as PROVINCE_NAME_TO_CODE,
 )
 from geocanoe.schema import database
+from geocanoe.schema.carbon import rebuild_carbon_accounting
+from geocanoe.schema.gasoline import (
+    conventional_cost_rows,
+    load_price_bundle,
+    map_conventional_prices,
+    validate_encoded_gasoline,
+)
 from geocanoe.schema.artifacts import (
     resolve_gasoline_demand_artifact_path,
     resolve_schema_artifact_paths,
@@ -96,11 +108,14 @@ PROCESSED_PIPELINE_IMPEDANCE = DATA_FILES / "processed" / "pipeline_impedance"
 PROCESSED_SCHEMA = DATA_FILES / "processed" / "schema"
 
 RAW_BASEMAP_PATH = RAW_BASEMAPS / "lpr_000b21a_e.shp"
-RAW_SCHEMA_PATH = DATA_FILES / "canoe_dataset_schema.sql"
-BASELINE_SQLITE_PATH = DATA_FILES / "CANOE_geospatial.sqlite"
 
-PROCESSED_LEGACY_INPUTS = DATA_FILES / "processed" / "legacy_inputs"
-SITES_PATH = PROCESSED_LEGACY_INPUTS / "sites_full_with_province.csv"
+TEMOA_SCHEMA_PACKAGE = "temoa.db_schema"
+TEMOA_SCHEMA_RESOURCE = "temoa_schema_v4.sql"
+EOS_SCHEMA_PACKAGE = "temoa.extensions.economies_of_scale"
+EOS_SCHEMA_RESOURCE = "tables.sql"
+
+ARCHIVED_LEGACY_INPUTS = DATA_FILES / "old_files" / "legacy_inputs"
+SITES_PATH = ARCHIVED_LEGACY_INPUTS / "sites_full_with_province.csv"
 
 PROCESSED_EMISSIONS_DIR = (
     DATA_FILES
@@ -110,10 +125,14 @@ PROCESSED_EMISSIONS_DIR = (
 )
 
 CO2_SOURCE_PATH = PROCESSED_EMISSIONS_DIR / "co2_large_facilities_2024_clean.gpkg"
+GRAPH_SNAP_AUDIT_DIR = DATA_FILES / "processed" / "emissions" / "graph_snap_audits"
 TRANSPORT_TECHS_PATH = REGISTRY_DIR / "transport_techs.csv"
 GEN_EFFICIENCIES_PATH = REGISTRY_DIR / "generation_efficiency.csv"
 TECHNOLOGIES_PATH = REGISTRY_DIR / "techs.csv"
-COMMODITIES_PATH = REGISTRY_DIR / "commodities.csv"
+_commodities_path = Registry().resolve_path("commodities")
+if _commodities_path is None:
+    raise ValueError("Bronze registry must define the commodities dataset.")
+COMMODITIES_PATH: Path = _commodities_path
 MODEL_CONFIG_PATH = REGISTRY_DIR / "model.toml"
 BASELINE_SCENARIO_PATH = REGISTRY_DIR / "scenarios" / "baseline.toml"
 
@@ -124,9 +143,9 @@ H2_PIPELINE_COST_DIR = (
     / "pipelines"
     / "h2_pipeline"
 )
-H2_ETLSEGMENT_TEMPLATE_PATH = (
+H2_EOS_TEMPLATE_PATH = (
     H2_PIPELINE_COST_DIR
-    / "h2_pipeline_etlsegment_template.csv"
+    / "h2_pipeline_eos_template.csv"
 )
 H2_OPEX_COEFFICIENT_PATH = (
     H2_PIPELINE_COST_DIR
@@ -137,9 +156,15 @@ DATA_ID = "GEO001"
 STAT_CANADA_LAMBERT_CRS = "EPSG:3347"
 CO2_KT_TO_T_FACTOR = 1000.0
 
+
+def resolve_h2_eos_template_path() -> Path:
+    """Return the canonical topology-free EOS template path."""
+
+    return H2_EOS_TEMPLATE_PATH
+
 STORAGE_ELIGIBILITY_COLUMNS = {
     "all_mapped": "storage_accessible",
-    "quantitative": "has_quantitative_storage_evidence",
+    "quantitative": "has_p50_capacity",
     "qualitative": "has_qualitative_storage_evidence",
 }
 
@@ -149,39 +174,26 @@ NODE_COSTINVEST_TECHS = ["ELC_GEN", "CO2_CAP"]
 
 # Technologies whose node-level Efficiency rows are restricted to regions with
 # positive gasoline demand rather than every selected graph node.
-GASOLINE_DEMAND_RESTRICTED_TECHS = {"GSL_BACKUP", "GSL_EXISTING"}
-
-# Efficiency row appended ahead of rebuild_node_efficiency() when
-# [legacy_gasoline].enabled is true. GSL_EXISTING draws from the same "ethos"
-# free-source commodity as CO2_CAP/ELC_GEN and outputs directly to "gsl" -
-# the same commodity GSL_PLANT produces and GSL_DEMAND consumes - so it is
-# fully decoupled from the CO2-capture / e-fuel synthesis chain.
-LEGACY_GASOLINE_TECH = "GSL_EXISTING"
-LEGACY_GASOLINE_EFFICIENCY_ROW = {
-    "tech": LEGACY_GASOLINE_TECH,
-    "input_comm": "ethos",
-    "output_comm": "gsl",
-    "efficiency": 1.0,
-}
+GASOLINE_DEMAND_RESTRICTED_TECHS = {"GSL_BACKUP"}
 
 GENERALIZED_PIPELINE_COST_NOTE = (
     "Temporary generalized pipeline cost-and-capacity assumption: the "
-    "processed H2 pipeline ETLSegment capacity breakpoints, CAPEX curve, "
+    "processed H2 pipeline EOS capacity breakpoints, CAPEX curve, "
     "fixed-OPEX slope, and variable-OPEX slope are applied to all pipeline "
     "technologies in transport_techs.csv. This assumption will be replaced "
     "as commodity-specific pipeline cost layers become available."
 )
 
-# Legacy analytical ETL cost curves retained for plant and electricity
+# Legacy analytical EOS investment cost curves retained for plant and electricity
 # transmission technologies. Curves are assigned only to the selected
 # geospatial topology and do not recreate the former grouped-site topology.
-ETL_COST_PARAMETERS = {
+EOS_INVESTMENT_COST_PARAMETERS = {
     "GSL_PLANT": {"a": 23334.0, "b": -0.4, "upper_vol": 1_000_000.0},
     "METOH_PLANT": {"a": 4500.0, "b": -0.3663, "upper_vol": 1_000_000.0},
     "ELC_TRANS": {"a": 2000.0, "b": -0.3, "upper_vol": 1_000_000.0},
 }
-ETL_RESOLUTION = 5
-ETL_SPACING = "log"
+EOS_RESOLUTION = 5
+EOS_SPACING = "log"
 
 
 @dataclass(frozen=True)
@@ -201,7 +213,12 @@ class ResolvedSchemaConfig:
     scenario_description : str
         Human-readable explanation from the selected scenario.
     fingerprint : str
-        Deterministic eight-character hash of effective Silver and model inputs.
+        Deterministic eight-character hash of effective Silver and model inputs
+        plus the GeoCANOE and Temoa implementation state.
+    implementation_digest : str
+        Full digest of schema-relevant GeoCANOE and Temoa source files.
+    artifact_barcode : str
+        Unique eight-character identifier for this individual build invocation.
     basemap_stem : str
         Stem of the selected Stage 1 basemap file.
     road_layer : str
@@ -254,13 +271,9 @@ class ResolvedSchemaConfig:
     storage_minimum_cumulative_activity : float
         System-wide lower bound on cumulative ``CO2_INJECT`` activity when the
         storage requirement is ``"minimum_cumulative_activity"``.
-    legacy_gasoline_enabled : bool
-        Whether the optional node-level existing ("legacy") gasoline supply
-        technology (``GSL_EXISTING``) is available. Disabled by default.
-    legacy_gasoline_years_of_demand : float
-        Equivalent years of a node's annual gasoline demand assumed already
-        available as existing legacy supply when ``legacy_gasoline_enabled``
-        is true.
+    pipeline_eos_stack_counts : dict[str, int]
+        Number of complete EOS capacity-cost curves tiled end-to-end for each
+        pipeline technology on every canonical corridor.
     output_sqlite_path : Path
         Path where the encoded CANOE/TEMOA SQLite database will be written.
     """
@@ -291,13 +304,35 @@ class ResolvedSchemaConfig:
     default_loan_rate: float
     storage_requirement: str
     storage_minimum_cumulative_activity: float
-    legacy_gasoline_enabled: bool
-    legacy_gasoline_years_of_demand: float
+    pipeline_eos_stack_counts: dict[str, int]
     output_sqlite_path: Path
+    implementation_digest: str = ""
+    artifact_barcode: str = ""
     roads_enabled: bool = True
     pipelines_enabled: bool = True
+    transmission_enabled: bool = False
+    disabled_transport_technologies: tuple[str, ...] = ()
     pipeline_impedance_scope: str = "none"
     pipeline_impedance_path: Path | None = None
+    row_cost_model: str = "none"
+    row_penalty_policy: str = "retain"
+    row_capex_multiplier: float = 0.7
+    row_technologies: tuple[str, ...] = ("CO2_PIPE", "GSL_PIPE", "H2_PIPE", "METOH_PIPE")
+    row_edge_connections_path: Path | None = None
+    no_row_eos_template_path: Path | None = None
+    existing_ng_row: ExistingNGROWConfig = ExistingNGROWConfig()
+    h2_pipeline_costs_config: Path | None = None
+    storage_capacity_mapping: str = "unlimited"
+    storage_sources: tuple[str, ...] = ()
+    emissions_policy: str = "none"
+    emissions_price_per_tonne: float = 0.0
+    fallback_gasoline_emission_factor: float = 0.0
+    storage_point_source_fraction: float = 0.0
+    storage_point_source_annual_emissions: float = 0.0
+    renewables_bundle_dir: Path | None = None
+    synthetic_gasoline_minimum_national_share: float = 0.0
+    conventional_gasoline_silver_config: Path | None = None
+    conventional_gasoline_evidence: dict | None = None
 
 
 @dataclass
@@ -340,8 +375,8 @@ class LoadedInputs:
         Raw technology definition table.
     commodities_raw : pd.DataFrame
         Raw commodity definition table.
-    h2_etlsegment_template : pd.DataFrame
-        Topology-free H2 pipeline CAPEX ETLSegment template.
+    h2_eos_template : pd.DataFrame
+        Topology-free H2 pipeline EOS investment-cost template.
     h2_opex_coefficients : pd.DataFrame
         Topology-free H2 pipeline fixed- and variable-OPEX coefficients.
     """
@@ -360,9 +395,13 @@ class LoadedInputs:
     gen_efficiencies_raw: pd.DataFrame
     technologies_raw: pd.DataFrame
     commodities_raw: pd.DataFrame
-    h2_etlsegment_template: pd.DataFrame
+    h2_eos_template: pd.DataFrame
     h2_opex_coefficients: pd.DataFrame
     pipeline_edge_impedance: pd.DataFrame | None = None
+    row_edge_connections: pd.DataFrame | None = None
+    no_row_eos_template: pd.DataFrame | None = None
+    storage_capacity_budgets: pd.DataFrame | None = None
+    conventional_gasoline_prices: pd.DataFrame | None = None
 
 
 @dataclass
@@ -413,7 +452,7 @@ class TechSpecs:
     ``transport_techs.csv`` has been split into pipeline, truck, and electricity
     transmission technology groups. The DataFrame fields preserve the parameter
     rows needed to build efficiency, variable-cost, investment-cost, and
-    ETLSegment tables. The set fields provide convenient technology-name groups
+    EOS investment-cost tables. The set fields provide convenient technology-name groups
     for filtering legacy rows, validating coverage, and enforcing mode-specific
     assumptions.
 
@@ -717,7 +756,9 @@ def resolve_schema_configuration(
         raise ValueError("Schema builds require an explicit model scenario.")
 
     validate_storage_capacity_bound_setting(
-        build_config.storage.use_capacity_bound
+        build_config.storage.use_capacity_bound,
+        build_config.storage.capacity_mapping,
+        build_config.storage.eligibility,
     )
     basemap_stem = select_basemap_stem_for_resolution(build_config, model_config)
 
@@ -747,26 +788,54 @@ def resolve_schema_configuration(
             / f"{basemap_stem}_pipeline_impedance_edges.csv"
         )
 
+    row_mode = model_config.pipeline_costs.row_cost_model
+    row_path = no_row_template_path = None
+    if model_config.transport_modes.pipelines_enabled and row_mode != "none":
+        if not build_config.existing_ng_row.enabled:
+            raise ValueError("ROW cost policy requires existing_ng_row.enabled in the Silver profile")
+        row_path = DATA_FILES / "processed/existing_ng_row" / build_config.build_id / basemap_stem / "row_edge_connections.csv"
+        if row_mode == "no_row_curve":
+            base = resolve_h2_eos_template_path()
+            no_row_template_path = base.parent / "variants/no_row_capex" / base.name
+
     if connection_method not in build_config.road_connectivity.methods:
         raise ValueError(
             "The schema road connection method was not generated by the "
             "configured road-connectivity stage."
         )
 
+    from geocanoe.schema.renewables import configured_bundle_dir, validate_bundle
+    renewables_bundle_dir = configured_bundle_dir(build_config, basemap_stem)
+    implementation_digest = build_schema_implementation_digest()
+    gasoline_config = PROJECT_ROOT / model_config.conventional_gasoline_silver_config
+    _, gasoline_evidence = load_price_bundle(
+        gasoline_config, model_config.time.start_year, model_config.time.end_year,
+    )
     fingerprint = build_schema_fingerprint(
         build_config=build_config,
         model_config=model_config,
         basemap_stem=basemap_stem,
+        implementation_digest=implementation_digest,
+        conventional_gasoline_identity=gasoline_evidence,
     )
-    artifacts = resolve_schema_artifact_paths(
-        project_root=PROJECT_ROOT,
-        basemap_stem=basemap_stem,
-        road_layer=road_layer,
-        connection_method=connection_method,
-        build_id=build_config.build_id,
-        scenario_id=model_config.scenario.scenario_id,
-        fingerprint=fingerprint,
-    )
+    if renewables_bundle_dir is not None:
+        contract_digest = hashlib.sha256((renewables_bundle_dir / "contract.json").read_bytes()).hexdigest()
+        fingerprint = hashlib.sha256((fingerprint + contract_digest).encode()).hexdigest()[:len(fingerprint)]
+    while True:
+        artifact_barcode = secrets.token_hex(4)
+        artifacts = resolve_schema_artifact_paths(
+            project_root=PROJECT_ROOT,
+            basemap_stem=basemap_stem,
+            road_layer=road_layer,
+            connection_method=connection_method,
+            build_id=build_config.build_id,
+            scenario_id=model_config.scenario.scenario_id,
+            fingerprint=fingerprint,
+            artifact_barcode=artifact_barcode,
+        )
+        manifest_path = artifacts.schema.with_suffix(".manifest.json")
+        if not artifacts.schema.exists() and not manifest_path.exists():
+            break
     gasoline_demand_path = resolve_gasoline_demand_artifact_path(
         project_root=PROJECT_ROOT,
         build_id=build_config.build_id,
@@ -789,8 +858,12 @@ def resolve_schema_configuration(
         road_region_overlay_path=artifacts.road_region_overlay,
         co2_storage_path=artifacts.co2_storage,
         gasoline_demand_path=gasoline_demand_path,
+        conventional_gasoline_silver_config=gasoline_config,
+        conventional_gasoline_evidence=gasoline_evidence,
         storage_eligibility=build_config.storage.eligibility,
         storage_use_capacity_bound=build_config.storage.use_capacity_bound,
+        storage_capacity_mapping=build_config.storage.capacity_mapping,
+        storage_sources=build_config.storage.sources,
         model_config_path=model_config.source_path,
         scenario_config_path=scenario_config_path,
         model_start_year=model_config.time.start_year,
@@ -798,39 +871,101 @@ def resolve_schema_configuration(
         emissions_projection_method=(
             model_config.emissions.projection_method
         ),
+        emissions_policy=model_config.emissions.policy,
+        synthetic_gasoline_minimum_national_share=model_config.synthetic_gasoline_minimum_national_share,
+        emissions_price_per_tonne=model_config.emissions.price_per_tonne,
+        fallback_gasoline_emission_factor=model_config.emissions.fallback_gasoline_emission_factor,
         global_discount_rate=model_config.finance.global_discount_rate,
         default_loan_rate=model_config.finance.default_loan_rate,
+        storage_point_source_fraction=model_config.storage.point_source_fraction,
         storage_requirement=model_config.storage.requirement,
         storage_minimum_cumulative_activity=(
             model_config.storage.minimum_cumulative_activity
         ),
-        legacy_gasoline_enabled=model_config.legacy_gasoline.enabled,
-        legacy_gasoline_years_of_demand=(
-            model_config.legacy_gasoline.years_of_demand
+        pipeline_eos_stack_counts=dict(
+            model_config.pipeline_costs.eos_stack_counts
         ),
         output_sqlite_path=artifacts.schema,
+        implementation_digest=implementation_digest,
+        artifact_barcode=artifact_barcode,
         roads_enabled=model_config.transport_modes.roads_enabled,
         pipelines_enabled=model_config.transport_modes.pipelines_enabled,
+        transmission_enabled=model_config.transport_modes.transmission_enabled,
+        disabled_transport_technologies=model_config.transport_modes.disabled_technologies,
         pipeline_impedance_scope=pipeline_impedance_scope,
         pipeline_impedance_path=pipeline_impedance_path,
+        row_cost_model=row_mode,
+        row_penalty_policy=model_config.pipeline_costs.row_penalty_policy,
+        row_capex_multiplier=model_config.pipeline_costs.row_capex_multiplier,
+        row_technologies=model_config.pipeline_costs.row_technologies,
+        row_edge_connections_path=row_path,
+        no_row_eos_template_path=no_row_template_path,
+        existing_ng_row=build_config.existing_ng_row,
+        h2_pipeline_costs_config=PROJECT_ROOT / build_config.h2_pipeline_costs_config,
+        renewables_bundle_dir=renewables_bundle_dir,
     )
 
-    ensure_baseline_sqlite_exists()
     validate_required_paths(config)
+    if renewables_bundle_dir is not None:
+        nodes = gpd.read_file(config.graph_node_path, columns=["region"], ignore_geometry=True)
+        validate_bundle(renewables_bundle_dir, nodes["region"], config.model_start_year)
 
     return config
+
+
+def build_schema_implementation_digest() -> str:
+    """Hash GeoCANOE schema code and the installed Temoa backend source.
+
+    The schema filename must change when implementation changes can alter either
+    the encoded database or how Temoa interprets it. Only source and SQL contract
+    files are included; caches and generated artifacts are intentionally excluded.
+    """
+    source_roots = {
+        "geocanoe": Path(__file__).resolve().parents[1],
+        "temoa": Path(str(resources.files("temoa"))).resolve(),
+    }
+    included_suffixes = {".py", ".sql"}
+    digest = hashlib.sha256()
+
+    for label, root in sorted(source_roots.items()):
+        if not root.is_dir():
+            raise FileNotFoundError(
+                f"Cannot fingerprint {label} implementation source: {root}"
+            )
+        source_files = sorted(
+            path
+            for path in root.rglob("*")
+            if path.is_file() and path.suffix.lower() in included_suffixes
+        )
+        for source_path in source_files:
+            relative_path = source_path.relative_to(root).as_posix()
+            digest.update(f"{label}:{relative_path}\0".encode("utf-8"))
+            digest.update(source_path.read_bytes())
+            digest.update(b"\0")
+
+    return digest.hexdigest()
 
 
 def build_schema_fingerprint(
     build_config: GeospatialBuildConfig,
     model_config: ModelConfig,
     basemap_stem: str,
+    implementation_digest: str | None = None,
+    conventional_gasoline_identity: dict | None = None,
 ) -> str:
-    """Hash normalized effective Silver and model settings for artifact identity."""
+    """Hash effective configuration and implementation for artifact identity."""
 
     silver = asdict(build_config)
     silver.pop("source_path", None)
     payload = {
+        "conventional_gasoline_inputs": conventional_gasoline_identity,
+        "commodities": {
+            "path": str(COMMODITIES_PATH.relative_to(PROJECT_ROOT)),
+            "sha256": hashlib.sha256(COMMODITIES_PATH.read_bytes()).hexdigest(),
+        },
+        "implementation": (
+            implementation_digest or build_schema_implementation_digest()
+        ),
         "silver": silver,
         "selected_basemap_stem": basemap_stem,
         "model": {
@@ -838,10 +973,25 @@ def build_schema_fingerprint(
             "finance": asdict(model_config.finance),
             "emissions": asdict(model_config.emissions),
             "storage": asdict(model_config.storage),
-            "legacy_gasoline": asdict(model_config.legacy_gasoline),
+            "synthetic_gasoline_minimum_national_share": model_config.synthetic_gasoline_minimum_national_share,
+            "conventional_gasoline_silver_config": model_config.conventional_gasoline_silver_config,
             "transport_modes": asdict(model_config.transport_modes),
             "pipeline_costs": asdict(model_config.pipeline_costs),
         },
+    }
+    # Cost assumptions and exact ROW evidence are inputs to artifact identity,
+    # in addition to the selected policy and implementation version.
+    cost_inputs = {"greenfield_eos": resolve_h2_eos_template_path()}
+    if model_config.pipeline_costs.row_cost_model == "no_row_curve":
+        base = resolve_h2_eos_template_path()
+        cost_inputs.update({"no_row_eos": base.parent / "variants/no_row_capex" / base.name,
+                            "cost_bundle": base.parent / "h2_cost_models_manifest.json",
+                            "engineering_assumptions": PROJECT_ROOT / build_config.h2_pipeline_costs_config})
+    if model_config.pipeline_costs.row_cost_model != "none":
+        cost_inputs["row_evidence"] = DATA_FILES / "processed/existing_ng_row" / build_config.build_id / basemap_stem / "manifest.json"
+    payload["pipeline_cost_inputs"] = {
+        role: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        for role, path in cost_inputs.items()
     }
     canonical = json.dumps(
         payload,
@@ -850,38 +1000,51 @@ def build_schema_fingerprint(
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()[:8]
 
-def ensure_baseline_sqlite_exists() -> None:
-    """Ensure the baseline CANOE/TEMOA SQLite database exists.
+def _read_packaged_sql(package: str, resource: str) -> str:
+    """Read a SQL resource from the installed TEMOA distribution."""
 
-    This helper checks whether the baseline SQLite database is already present.
-    If it is missing, the function creates it from the raw CANOE/TEMOA schema
-    SQL file. This provides a clean database structure that can be loaded and
-    rebuilt with the selected geospatial topology.
+    sql_resource = resources.files(package).joinpath(resource)
+    if not sql_resource.is_file():
+        raise FileNotFoundError(
+            f"Installed TEMOA SQL resource is missing: {package}/{resource}"
+        )
+    return sql_resource.read_text(encoding="utf-8")
 
-    Returns
-    -------
-    None
 
-    Raises
-    ------
-    FileNotFoundError
-        If the baseline SQLite database is missing and the raw schema SQL file
-        needed to create it is also missing.
-    """
-    if BASELINE_SQLITE_PATH.exists():
-        return
+def initialize_temoa_v4_schema(connection: sqlite3.Connection) -> None:
+    """Install the TEMOA v4 core schema and EOS extension schema."""
 
-    if not RAW_SCHEMA_PATH.exists():
-        raise FileNotFoundError(f"Missing raw schema SQL: {RAW_SCHEMA_PATH}")
-
-    print("\nBaseline SQLite not found.")
-    print(f"Creating baseline SQLite from: {RAW_SCHEMA_PATH}")
-    print(f"Output baseline SQLite: {BASELINE_SQLITE_PATH}")
-
-    database.convert_sql_to_sqlite(
-        RAW_SCHEMA_PATH,
-        BASELINE_SQLITE_PATH,
+    connection.executescript(
+        _read_packaged_sql(TEMOA_SCHEMA_PACKAGE, TEMOA_SCHEMA_RESOURCE)
     )
+    connection.executescript(
+        _read_packaged_sql(EOS_SCHEMA_PACKAGE, EOS_SCHEMA_RESOURCE)
+    )
+    connection.commit()
+
+
+def load_empty_temoa_v4_tables() -> dict[str, pd.DataFrame]:
+    """Return empty/default tables from the installed v4 and EOS schemas."""
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        initialize_temoa_v4_schema(connection)
+        table_names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"
+            ).fetchall()
+        ]
+        return {
+            table_name: pd.read_sql_query(
+                f'SELECT * FROM "{table_name}"', connection
+            )
+            for table_name in table_names
+        }
+    finally:
+        connection.close()
 
 def validate_required_paths(config: ResolvedSchemaConfig) -> None:
     """Validate that all inputs required for schema building exist.
@@ -908,8 +1071,6 @@ def validate_required_paths(config: ResolvedSchemaConfig) -> None:
         If one or more required input files are missing.
     """
     required_paths = {
-        "raw_schema": RAW_SCHEMA_PATH,
-        "baseline_sqlite": BASELINE_SQLITE_PATH,
         "sites": SITES_PATH,
         "gasoline_demand": config.gasoline_demand_path,
         "co2_source": CO2_SOURCE_PATH,
@@ -919,19 +1080,29 @@ def validate_required_paths(config: ResolvedSchemaConfig) -> None:
         "commodities": COMMODITIES_PATH,
         "model_config": config.model_config_path,
         "model_scenario": config.scenario_config_path,
-        "h2_etlsegment_template": H2_ETLSEGMENT_TEMPLATE_PATH,
+        "h2_eos_template": resolve_h2_eos_template_path(),
         "h2_opex_coefficients": H2_OPEX_COEFFICIENT_PATH,
         "processed_basemap": config.basemap_path,
         "graph_nodes": config.graph_node_path,
         "graph_edges": config.graph_edge_path,
         "co2_storage": config.co2_storage_path,
     }
+    if config.conventional_gasoline_silver_config is not None:
+        required_paths["conventional_gasoline_silver_config"] = config.conventional_gasoline_silver_config
+    if config.renewables_bundle_dir is not None:
+        required_paths.pop("sites")
+        required_paths["renewable_contract"] = config.renewables_bundle_dir / "contract.json"
     if config.roads_enabled:
         required_paths.update({
             "road_edge_connections": config.road_edge_connections_path,
             "road_edges_gpkg": config.road_edges_gpkg_path,
             "road_region_overlay": config.road_region_overlay_path,
         })
+    if config.row_edge_connections_path is not None:
+        required_paths["row_edge_connections"] = config.row_edge_connections_path
+        required_paths["row_manifest"] = config.row_edge_connections_path.parent / "manifest.json"
+    if config.no_row_eos_template_path is not None:
+        required_paths["no_row_eos_template"] = config.no_row_eos_template_path
     if config.pipeline_impedance_path is not None:
         required_paths["pipeline_edge_impedance"] = config.pipeline_impedance_path
 
@@ -1133,15 +1304,55 @@ def validate_gasoline_demand_region_coverage(
 
 def validate_storage_capacity_bound_setting(
     use_capacity_bound: bool,
+    capacity_mapping: str = "unlimited",
+    eligibility: str = "quantitative",
 ) -> None:
-    """Reject unsupported numerical storage-capacity bounds early."""
-    if use_capacity_bound:
+    """Reject inconsistent or non-quantitative capacity settings early."""
+    if capacity_mapping not in {"unlimited", "equal_weighted", "shared"}:
+        raise ValueError("Unknown storage capacity_mapping.")
+    if use_capacity_bound and capacity_mapping == "unlimited":
         raise ValueError(
-            "storage.use_capacity_bound=true is not supported by the current "
-            "Silver product because it has no allocated numerical regional "
-            "CO2 storage-capacity field. Keep it false until that field is "
-            "available."
+            "No allocated numerical regional storage mapping selected; "
+            "choose equal_weighted or shared."
         )
+    if use_capacity_bound != (capacity_mapping != "unlimited"):
+        raise ValueError("Storage capacity bound and mapping are inconsistent.")
+    if use_capacity_bound and eligibility != "quantitative":
+        raise ValueError("Storage capacity bounds require quantitative eligibility.")
+
+
+def validate_storage_build_settings(
+    path: Path, eligibility: str, sources: tuple[str, ...],
+) -> None:
+    """Prevent a shared Silver filename from silently using different sources."""
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_build_settings'"
+        ).fetchone()
+        if not exists:
+            defaults = {"quantitative": {"NATCARB", "BC_STORAGE_ATLAS"},
+                        "qualitative": {"ATLANTIC_COS"},
+                        "all_mapped": {"NATCARB", "BC_STORAGE_ATLAS", "ATLANTIC_COS"}}
+            if sources and set(sources) != defaults[eligibility]:
+                raise ValueError("Selected storage sources require rebuilt Silver source metadata.")
+            return
+        row = connection.execute("SELECT eligibility, sources FROM storage_build_settings").fetchone()
+        if row is None or row[0] != eligibility or set(json.loads(row[1])) != set(sources):
+            raise ValueError("Silver storage eligibility/sources differ from this profile; rebuild Silver first.")
+    finally:
+        connection.close()
+
+
+def load_storage_capacity_budgets(path: Path) -> pd.DataFrame:
+    """Require the numerical Silver table for capped builds."""
+    with sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_capacity_mapping'"
+        ).fetchone()
+        if not exists:
+            raise ValueError("Capped storage requires storage_capacity_mapping; rebuild Silver first.")
+        return pd.read_sql_query("SELECT * FROM storage_capacity_mapping", connection)
 
 
 def select_storage_eligible_regions(
@@ -1242,10 +1453,10 @@ def validate_clean_emissions(co2_raw: gpd.GeoDataFrame) -> None:
     print("Clean emissions input validated.")
 
 
-def validate_h2_etlsegment_template(
-    etl_template: pd.DataFrame,
+def validate_h2_eos_template(
+    eos_template: pd.DataFrame,
 ) -> None:
-    """Validate the topology-free hydrogen-pipeline ETLSegment template.
+    """Validate the topology-free hydrogen-pipeline EOS investment template.
 
     The template is checked for the complete set of columns required to construct
     pipeline investment-cost segments. Numeric fields are converted and validated
@@ -1258,8 +1469,8 @@ def validate_h2_etlsegment_template(
 
     Parameters
     ----------
-    etl_template : pd.DataFrame
-        Topology-independent H2 pipeline ETLSegment template containing capacity
+    eos_template : pd.DataFrame
+        Topology-independent H2 pipeline EOS investment template containing capacity
         bounds, CAPEX bounds per kilometre, segment identifiers, and provenance
         metadata.
 
@@ -1270,8 +1481,8 @@ def validate_h2_etlsegment_template(
     Raises
     ------
     ValueError
-        If the template is empty, required columns are missing, technology or data
-        identifiers are invalid, numeric fields contain invalid values, segment
+        If the template is empty, required columns are missing, technology labels
+        are invalid, numeric fields contain invalid values, segment
         identifiers are not sequential integers, or capacity and cost bounds are
         non-increasing, non-zero at the origin, or non-contiguous.
     """
@@ -1279,32 +1490,31 @@ def validate_h2_etlsegment_template(
     required_columns = {
         "tech_or_group",
         "segment",
-        "cap_lower",
-        "cap_upper",
+        "capacity_lower",
+        "capacity_upper",
         "cost_lower_per_km",
         "cost_upper_per_km",
-        "data_id",
     }
-    missing_columns = required_columns - set(etl_template.columns)
+    missing_columns = required_columns - set(eos_template.columns)
     if missing_columns:
         raise ValueError(
-            "H2 ETLSegment template is missing required columns: "
+            "H2 cost_invest_eos template is missing required columns: "
             f"{sorted(missing_columns)}"
         )
 
-    if etl_template.empty:
-        raise ValueError("H2 ETLSegment template is empty.")
+    if eos_template.empty:
+        raise ValueError("H2 cost_invest_eos template is empty.")
 
-    if set(etl_template["tech_or_group"].astype(str)) != {"H2_PIPE"}:
+    if set(eos_template["tech_or_group"].astype(str)) != {"H2_PIPE"}:
         raise ValueError(
-            "H2 ETLSegment template must contain only tech_or_group='H2_PIPE'."
+            "H2 cost_invest_eos template must contain only tech_or_group='H2_PIPE'."
         )
 
-    template = etl_template.copy()
+    template = eos_template.copy()
     numeric_columns = [
         "segment",
-        "cap_lower",
-        "cap_upper",
+        "capacity_lower",
+        "capacity_upper",
         "cost_lower_per_km",
         "cost_upper_per_km",
     ]
@@ -1312,18 +1522,18 @@ def validate_h2_etlsegment_template(
         template[column] = pd.to_numeric(template[column], errors="coerce")
         if template[column].isna().any():
             raise ValueError(
-                f"H2 ETLSegment template column '{column}' contains invalid values."
+                f"H2 cost_invest_eos template column '{column}' contains invalid values."
             )
         if not np.isfinite(template[column].to_numpy(dtype=float)).all():
             raise ValueError(
-                f"H2 ETLSegment template column '{column}' contains non-finite values."
+                f"H2 cost_invest_eos template column '{column}' contains non-finite values."
             )
 
     if not np.allclose(
         template["segment"].to_numpy(dtype=float),
         template["segment"].to_numpy(dtype=int),
     ):
-        raise ValueError("H2 ETLSegment segment identifiers must be integers.")
+        raise ValueError("H2 cost_invest_eos segment identifiers must be integers.")
 
     template["segment"] = template["segment"].astype(int)
     template = template.sort_values("segment").reset_index(drop=True)
@@ -1331,12 +1541,12 @@ def validate_h2_etlsegment_template(
     expected_segments = np.arange(len(template), dtype=int)
     if not np.array_equal(template["segment"].to_numpy(), expected_segments):
         raise ValueError(
-            "H2 ETLSegment segments must be unique and sequential from zero."
+            "H2 cost_invest_eos segments must be unique and sequential from zero."
         )
 
-    if not (template["cap_upper"] > template["cap_lower"]).all():
+    if not (template["capacity_upper"] > template["capacity_lower"]).all():
         raise ValueError(
-            "Every H2 ETLSegment row must have cap_upper > cap_lower."
+            "Every H2 cost_invest_eos row must have capacity_upper > capacity_lower."
         )
 
     if not (
@@ -1344,46 +1554,41 @@ def validate_h2_etlsegment_template(
         > template["cost_lower_per_km"]
     ).all():
         raise ValueError(
-            "Every H2 ETLSegment row must have "
+            "Every H2 cost_invest_eos row must have "
             "cost_upper_per_km > cost_lower_per_km."
         )
 
-    cap_lower_values = template["cap_lower"].to_numpy(dtype=float)
+    capacity_lower_values = template["capacity_lower"].to_numpy(dtype=float)
     cost_lower_values = template["cost_lower_per_km"].to_numpy(dtype=float)
 
-    if not np.isclose(cap_lower_values[0], 0.0):
+    if not np.isclose(capacity_lower_values[0], 0.0):
         raise ValueError(
-            "The H2 ETLSegment curve must begin at zero capacity."
+            "The H2 cost_invest_eos curve must begin at zero capacity."
         )
 
     if not np.isclose(cost_lower_values[0], 0.0):
         raise ValueError(
-            "The H2 ETLSegment curve must begin at zero CAPEX."
+            "The H2 cost_invest_eos curve must begin at zero CAPEX."
         )
 
     if len(template) > 1:
         if not np.allclose(
-            template["cap_upper"].iloc[:-1].to_numpy(dtype=float),
-            template["cap_lower"].iloc[1:].to_numpy(dtype=float),
+            template["capacity_upper"].iloc[:-1].to_numpy(dtype=float),
+            template["capacity_lower"].iloc[1:].to_numpy(dtype=float),
         ):
-            raise ValueError("H2 ETLSegment capacity bounds are not contiguous.")
+            raise ValueError("H2 cost_invest_eos capacity bounds are not contiguous.")
 
         if not np.allclose(
             template["cost_upper_per_km"].iloc[:-1].to_numpy(dtype=float),
             template["cost_lower_per_km"].iloc[1:].to_numpy(dtype=float),
         ):
-            raise ValueError("H2 ETLSegment cost bounds are not contiguous.")
+            raise ValueError("H2 cost_invest_eos cost bounds are not contiguous.")
 
-    if set(template["data_id"].astype(str)) != {DATA_ID}:
-        raise ValueError(
-            f"H2 ETLSegment data_id must be exactly '{DATA_ID}'."
-        )
-
-    cap_upper_values = template["cap_upper"].to_numpy(dtype=float)
-    maximum_capacity = cap_upper_values.max()
+    capacity_upper_values = template["capacity_upper"].to_numpy(dtype=float)
+    maximum_capacity = capacity_upper_values.max()
 
     print(
-        "H2 ETLSegment template validated: "
+        "H2 cost_invest_eos template validated: "
         f"{len(template):,} segment(s), "
         f"0 to {maximum_capacity:,.0f} t H2/year."
     )
@@ -1514,7 +1719,18 @@ def load_inputs(config: ResolvedSchemaConfig) -> LoadedInputs:
     """
     print("\nLoading selected geospatial and CANOE inputs...")
 
+    gasoline_prices, gasoline_evidence = load_price_bundle(
+        config.conventional_gasoline_silver_config, config.model_start_year,
+        config.model_end_year,
+    )
+    if gasoline_evidence != config.conventional_gasoline_evidence:
+        raise ValueError("Conventional gasoline inputs changed after Gold identity resolution")
+
+    if config.row_cost_model == "no_row_curve" and config.pipelines_enabled:
+        from geocanoe.schema.row_costs import validate_cost_bundle
+        validate_cost_bundle(resolve_h2_eos_template_path(), config.no_row_eos_template_path, config.h2_pipeline_costs_config)
     inputs = LoadedInputs(
+        conventional_gasoline_prices=gasoline_prices,
         basemap=gpd.read_file(config.basemap_path),
         graph_nodes=gpd.read_file(config.graph_node_path),
         graph_edges=pd.read_csv(config.graph_edge_path),
@@ -1548,15 +1764,21 @@ def load_inputs(config: ResolvedSchemaConfig) -> LoadedInputs:
             config.gasoline_demand_path,
             layer="regional_gasoline_demand",
         ),
-        db=database.sqlite_to_dfs(BASELINE_SQLITE_PATH),
-        sites_raw=pd.read_csv(SITES_PATH),
+        db=load_empty_temoa_v4_tables(),
+        sites_raw=(pd.DataFrame({"lon": pd.Series(dtype=float), "lat": pd.Series(dtype=float),
+                                  "LCOE": pd.Series(dtype=float), "max_elec": pd.Series(dtype=float),
+                                  "province": pd.Series(dtype=str)})
+                   if config.renewables_bundle_dir is not None else pd.read_csv(SITES_PATH)),
         co2_raw=gpd.read_file(CO2_SOURCE_PATH),
         transport_techs_raw=pd.read_csv(TRANSPORT_TECHS_PATH),
         gen_efficiencies_raw=pd.read_csv(GEN_EFFICIENCIES_PATH),
         technologies_raw=pd.read_csv(TECHNOLOGIES_PATH),
         commodities_raw=pd.read_csv(COMMODITIES_PATH),
-        h2_etlsegment_template=pd.read_csv(H2_ETLSEGMENT_TEMPLATE_PATH),
+        h2_eos_template=pd.read_csv(resolve_h2_eos_template_path()),
         h2_opex_coefficients=pd.read_csv(H2_OPEX_COEFFICIENT_PATH),
+        row_edge_connections=(load_row_edges(config.row_edge_connections_path, config.graph_edge_path, config.basemap_path, config.existing_ng_row)
+                              if config.row_edge_connections_path is not None else None),
+        no_row_eos_template=(pd.read_csv(config.no_row_eos_template_path) if config.no_row_eos_template_path is not None else None),
         pipeline_edge_impedance=(
             pd.read_csv(config.pipeline_impedance_path)
             if config.pipeline_impedance_path is not None
@@ -1579,6 +1801,11 @@ def load_inputs(config: ResolvedSchemaConfig) -> LoadedInputs:
         )
 
     validate_clean_emissions(inputs.co2_raw)
+    validate_storage_build_settings(
+        config.co2_storage_path, config.storage_eligibility, config.storage_sources
+    )
+    if config.storage_use_capacity_bound:
+        inputs.storage_capacity_budgets = load_storage_capacity_budgets(config.co2_storage_path)
     validate_storage_region_coverage(
         inputs.storage_regions,
         inputs.graph_nodes,
@@ -1588,7 +1815,7 @@ def load_inputs(config: ResolvedSchemaConfig) -> LoadedInputs:
         inputs.gasoline_regions,
         inputs.graph_nodes,
     )
-    validate_h2_etlsegment_template(inputs.h2_etlsegment_template)
+    validate_h2_eos_template(inputs.h2_eos_template)
     validate_h2_opex_coefficients(inputs.h2_opex_coefficients)
 
     print(f"Basemap regions: {len(inputs.basemap):,}")
@@ -1600,7 +1827,7 @@ def load_inputs(config: ResolvedSchemaConfig) -> LoadedInputs:
     print(f"Regional gasoline-demand rows: {len(inputs.gasoline_regions):,}")
     print(f"Baseline database tables: {len(inputs.db):,}")
     print(f"Clean spatial CO2 facilities: {len(inputs.co2_raw):,}")
-    print(f"H2 ETLSegment template rows: {len(inputs.h2_etlsegment_template):,}")
+    print(f"H2 EOS template rows: {len(inputs.h2_eos_template):,}")
     print(f"H2 OPEX coefficient rows: {len(inputs.h2_opex_coefficients):,}")
     if inputs.pipeline_edge_impedance is not None:
         print(
@@ -1615,7 +1842,7 @@ def attach_pipeline_cost_distances(
     graph_edges: pd.DataFrame,
     pipeline_edge_impedance: pd.DataFrame | None,
     impedance_scope: str,
-) -> pd.DataFrame:
+    ) -> pd.DataFrame:
     """Join Silver edge weights and derive pipeline-specific cost distances.
 
     The graph's physical ``distance_km`` is never modified. Depending on the
@@ -1623,7 +1850,7 @@ def attach_pipeline_cost_distances(
     all pipeline cost distances, or neither.
     """
 
-    supported_scopes = {"none", "etl_capex_only", "all_km_dependent"}
+    supported_scopes = {"none", "eos_capex_only", "all_km_dependent"}
     if impedance_scope not in supported_scopes:
         raise ValueError(
             "Unsupported pipeline impedance scope: "
@@ -1766,7 +1993,7 @@ def attach_pipeline_cost_distances(
     edges["pipeline_capex_distance_km"] = physical_distance
     edges["pipeline_fixed_opex_distance_km"] = physical_distance
     edges["pipeline_variable_opex_distance_km"] = physical_distance
-    if impedance_scope in {"etl_capex_only", "all_km_dependent"}:
+    if impedance_scope in {"eos_capex_only", "all_km_dependent"}:
         edges["pipeline_capex_distance_km"] = edges["effective_distance_km"]
     if impedance_scope == "all_km_dependent":
         edges["pipeline_fixed_opex_distance_km"] = edges["effective_distance_km"]
@@ -1781,6 +2008,7 @@ def build_canonical_links(
     road_edge_connections: pd.DataFrame,
     config: ResolvedSchemaConfig,
     pipeline_edge_impedance: pd.DataFrame | None = None,
+    row_edge_connections: pd.DataFrame | None = None,
 ) -> CanonicalLinks:
     """Build canonical node and edge regions for schema encoding.
 
@@ -1864,6 +2092,8 @@ def build_canonical_links(
             else "none"
         ),
     )
+    if config.pipelines_enabled and config.row_cost_model != "none":
+        pipeline_links = attach_row_evidence(pipeline_links, row_edge_connections)
     pipeline_links["canoe_region"] = pipeline_links["edge_region"]
 
     canonical = CanonicalLinks(
@@ -2045,9 +2275,18 @@ def select_enabled_transport_tech_specs(
     *,
     roads_enabled: bool,
     pipelines_enabled: bool,
+    transmission_enabled: bool = False,
+    disabled_technologies: tuple[str, ...] = (),
 ) -> TechSpecs:
     """Return transport specifications restricted by the Gold master switches."""
 
+    disabled = set(disabled_technologies)
+    unknown = disabled - specs.transport_techs
+    if unknown:
+        raise ValueError(
+            "[transport_modes].disabled_technologies contains unknown transport "
+            f"technologies: {sorted(unknown)}."
+        )
     pipeline_tech_specs = (
         specs.pipeline_tech_specs.copy()
         if pipelines_enabled
@@ -2058,17 +2297,32 @@ def select_enabled_transport_tech_specs(
         if roads_enabled
         else specs.truck_tech_specs.iloc[0:0].copy()
     )
+    pipeline_tech_specs = pipeline_tech_specs.loc[
+        ~pipeline_tech_specs["tech"].isin(disabled)
+    ].copy()
+    truck_tech_specs = truck_tech_specs.loc[
+        ~truck_tech_specs["tech"].isin(disabled)
+    ].copy()
+    transmission_tech_specs = (
+        specs.transmission_tech_specs
+        if transmission_enabled
+        else specs.transmission_tech_specs.iloc[0:0]
+    )
+    transmission_tech_specs = transmission_tech_specs.loc[
+        ~transmission_tech_specs["tech"].isin(disabled)
+    ].copy()
+    trans_techs = set(transmission_tech_specs["tech"])
     pipe_techs = set(pipeline_tech_specs["tech"])
     truck_techs = set(truck_tech_specs["tech"])
 
     return TechSpecs(
         pipeline_tech_specs=pipeline_tech_specs,
         truck_tech_specs=truck_tech_specs,
-        transmission_tech_specs=specs.transmission_tech_specs.copy(),
+        transmission_tech_specs=transmission_tech_specs,
         pipe_techs=pipe_techs,
         truck_techs=truck_techs,
-        trans_techs=set(specs.trans_techs),
-        transport_techs=pipe_techs | truck_techs | set(specs.trans_techs),
+        trans_techs=trans_techs,
+        transport_techs=pipe_techs | truck_techs | trans_techs,
     )
 
 
@@ -2501,27 +2755,28 @@ def snap_points_to_graph_nodes(
                 .replace("+", "and")
             )
             diagnostic_path = (
-                PROCESSED_LEGACY_INPUTS
+                GRAPH_SNAP_AUDIT_DIR
                 / f"{safe_label}_graph_snap_distance_audit.csv"
             )
+            diagnostic_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 diagnostic.to_csv(diagnostic_path, index=False)
             except PermissionError:
                 timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
                 diagnostic_path = (
-                PROCESSED_LEGACY_INPUTS
-                / (
-                    f"{safe_label}_graph_snap_distance_audit_"
-                    f"{timestamp}.csv"
+                    GRAPH_SNAP_AUDIT_DIR
+                    / (
+                        f"{safe_label}_graph_snap_distance_audit_"
+                        f"{timestamp}.csv"
+                    )
                 )
-            )
-            diagnostic.to_csv(diagnostic_path, index=False)
+                diagnostic.to_csv(diagnostic_path, index=False)
 
-            print(
-                "The default audit CSV is open or locked. "
-                "Wrote a timestamped audit file instead.",
-                flush=True,
-            )
+                print(
+                    "The default audit CSV is open or locked. "
+                    "Wrote a timestamped audit file instead.",
+                    flush=True,
+                )
 
             largest_distances = (
                 diagnostic["snap_distance_km"]
@@ -2659,19 +2914,25 @@ def build_site_attributes(
     numeric_cols = raw_points_non_co2.select_dtypes(include="number").columns
     raw_points_non_co2[numeric_cols] = raw_points_non_co2[numeric_cols].fillna(0)
 
-    raw_points_non_co2, excluded_non_co2 = (
-        filter_to_configured_provinces(
-            data=raw_points_non_co2,
-            configured_provinces=build_config.study_area.provinces,
+    if raw_points_non_co2.empty:
+        # Renewable supply uses full Silver polygons, not legacy LCOE site points.
+        excluded_non_co2 = raw_points_non_co2.copy()
+        snapped_non_co2 = pd.DataFrame({"region": pd.Series(dtype=str),
+                                       "LCOE": pd.Series(dtype=float), "max_elec": pd.Series(dtype=float)})
+    else:
+        raw_points_non_co2, excluded_non_co2 = (
+            filter_to_configured_provinces(
+                data=raw_points_non_co2,
+                configured_provinces=build_config.study_area.provinces,
+                dataset_label="sites_full",
+            )
+        )
+
+        snapped_non_co2 = snap_points_to_graph_nodes(
+            points=raw_points_non_co2,
+            context=assignment_context,
             dataset_label="sites_full",
         )
-    )
-
-    snapped_non_co2 = snap_points_to_graph_nodes(
-        points=raw_points_non_co2,
-        context=assignment_context,
-        dataset_label="sites_full",
-    )
 
     co2_facilities = inputs.co2_raw.copy()
     co2_facilities["co2"] = pd.to_numeric(
@@ -2727,7 +2988,7 @@ def build_site_attributes(
     )
 
     regional_gasoline_demand = inputs.gasoline_regions[
-        ["region", "demand"]
+        ["region", "province", "demand"]
     ].copy()
     regional_gasoline_demand["region"] = (
         regional_gasoline_demand["region"].astype(str)
@@ -2837,7 +3098,7 @@ def rebuild_demand(
         .reset_index(drop=True)
     )
 
-    db_encoded["Demand"] = pd.DataFrame(
+    db_encoded["demand"] = pd.DataFrame(
         {
             "region": demand_sites["region"],
             "period": model_period,
@@ -2858,12 +3119,12 @@ def rebuild_demand(
         }
     )
 
-    assert db_encoded["Demand"]["region"].nunique() == len(
-        db_encoded["Demand"]
+    assert db_encoded["demand"]["region"].nunique() == len(
+        db_encoded["demand"]
     )
-    assert db_encoded["Demand"]["demand"].gt(0).all()
+    assert db_encoded["demand"]["demand"].gt(0).all()
 
-    print(f"Demand rows: {len(db_encoded['Demand']):,}")
+    print(f"Demand rows: {len(db_encoded['demand']):,}")
 
 
 def rebuild_capacity_limits(
@@ -2919,7 +3180,7 @@ def rebuild_capacity_limits(
             f"{emissions_projection_method!r}."
         )
 
-    db_encoded["LimitCapacity"] = pd.concat(
+    db_encoded["limit_capacity"] = pd.concat(
         [
             pd.DataFrame(
                 {
@@ -2968,9 +3229,107 @@ def rebuild_capacity_limits(
         ignore_index=True,
     )
 
-    assert len(db_encoded["LimitCapacity"]) == 2 * len(site_attributes)
+    assert len(db_encoded["limit_capacity"]) == 2 * len(site_attributes)
 
-    print(f"LimitCapacity rows: {len(db_encoded['LimitCapacity']):,}")
+    print(f"LimitCapacity rows: {len(db_encoded['limit_capacity']):,}")
+
+
+def rebuild_storage_capacity_limits(
+    db_encoded: dict[str, pd.DataFrame],
+    budgets: pd.DataFrame | None,
+    mapping: str,
+    model_period: int,
+    period_years: int,
+) -> None:
+    """Cap cumulative storage through annual-equivalent single-period limits.
+
+    Shared pools unique assessment P50 totals globally. Equal weighting sums
+    each assessment's equal cell shares at each model region. Neither option
+    imposes an independently estimated injection-rate constraint.
+    """
+    if mapping == "unlimited":
+        return
+    if mapping not in {"equal_weighted", "shared"}:
+        raise ValueError("Unknown storage capacity mapping.")
+    if budgets is None or budgets.empty:
+        raise ValueError("Capped storage requires nonempty Silver P50 capacity budgets.")
+    if period_years <= 0:
+        raise ValueError("Storage capacity period_years must be positive.")
+    required = {"storage_assessment_id", "region", "p50_tonnes", "equal_weighted_p50_tonnes"}
+    if not required.issubset(budgets.columns):
+        raise ValueError("Silver storage capacity mapping is missing required columns.")
+    if budgets.duplicated(["storage_assessment_id", "region"]).any():
+        raise ValueError("Duplicate assessment-region capacity budgets.")
+    for field in ["p50_tonnes", "equal_weighted_p50_tonnes"]:
+        values = pd.to_numeric(budgets[field], errors="coerce")
+        if not (values.gt(0) & values.lt(float("inf"))).all():
+            raise ValueError("Silver capacity budgets must be finite and positive.")
+    grouped = budgets.groupby("storage_assessment_id")
+    if grouped["p50_tonnes"].nunique().ne(1).any():
+        raise ValueError("Inconsistent P50 totals within an assessment.")
+    totals = grouped["p50_tonnes"].first()
+    shares = grouped["equal_weighted_p50_tonnes"].sum()
+    if not np.allclose(totals, shares):
+        raise ValueError("Equal capacity shares do not conserve assessment P50 totals.")
+    eligible = set(db_encoded["efficiency"].loc[
+        db_encoded["efficiency"]["tech"].eq("CO2_INJECT"), "region"
+    ])
+    if set(budgets["region"]) != eligible:
+        raise ValueError("Silver capacity budgets do not match eligible injection regions.")
+    if mapping == "shared":
+        capacities = pd.Series({"global": totals.sum()})
+    else:
+        capacities = budgets.groupby("region")["equal_weighted_p50_tonnes"].sum()
+    rows = [
+        {"region": region, "period": model_period, "tech_or_group": "CO2_INJECT",
+         "operator": "le", "activity": float(capacity / period_years),
+         "units": "t CO2/year", "notes": f"P50 {mapping} cumulative capacity over {period_years} years",
+         "data_id": DATA_ID}
+        for region, capacity in capacities.items()
+    ]
+    limits = pd.DataFrame(rows, columns=db_encoded["limit_activity"].columns)
+    existing = db_encoded["limit_activity"]
+    db_encoded["limit_activity"] = (
+        limits if existing.empty else pd.concat([existing, limits], ignore_index=True)
+    )
+
+
+def resolve_storage_target(
+    config: ResolvedSchemaConfig,
+    site_attributes: pd.DataFrame,
+) -> ResolvedSchemaConfig:
+    """Resolve storage policy against positive point-source emissions in Gold.
+
+    Use the post-filtering, post-snapping regional baseline also used to encode
+    CO2_CAP availability. Excluded facilities and prospective DAC are not part
+    of this denominator. This removes source-quantity overcommitment, but does
+    not guarantee feasibility under network, fuel, or geological constraints.
+    """
+    if site_attributes["region"].duplicated().any():
+        raise ValueError("Storage target baseline requires unique site regions.")
+    emissions = pd.to_numeric(site_attributes["co2"], errors="coerce")
+    if not emissions.map(lambda value: math.isfinite(value) and value >= 0).all():
+        raise ValueError("Storage target point-source emissions must be finite and nonnegative.")
+    annual_baseline = float(emissions.sum())
+    target = config.storage_minimum_cumulative_activity
+    if config.storage_requirement == "minimum_point_source_fraction":
+        fraction = config.storage_point_source_fraction
+        if not math.isfinite(fraction) or not 0 < fraction <= 1:
+            raise ValueError("Storage point-source fraction must be greater than 0 and at most 1.")
+        years = config.model_end_year - config.model_start_year
+        if years <= 0 or annual_baseline <= 0:
+            raise ValueError("A fractional storage target requires positive point-source emissions and period duration.")
+        target = fraction * annual_baseline * years
+        print(
+            f"Storage target: {fraction:.1%} of {annual_baseline:,.2f} t CO2e/year "
+            f"point-source emissions = {target / years:,.2f} t/year; "
+            f"{target:,.2f} t over {years} years"
+        )
+    return replace(
+        config,
+        storage_minimum_cumulative_activity=target,
+        storage_point_source_annual_emissions=annual_baseline,
+    )
 
 
 def rebuild_storage_activity_limit(
@@ -2990,10 +3349,10 @@ def rebuild_storage_activity_limit(
     for other technologies are preserved.
     """
 
-    if requirement not in {"none", "minimum_cumulative_activity"}:
+    if requirement not in {"none", "minimum_cumulative_activity", "minimum_point_source_fraction"}:
         raise ValueError(
             "Storage requirement must be 'none' or "
-            "'minimum_cumulative_activity'."
+            "'minimum_cumulative_activity' or 'minimum_point_source_fraction'."
         )
 
     if minimum_cumulative_activity < 0:
@@ -3001,8 +3360,8 @@ def rebuild_storage_activity_limit(
     if period_years <= 0:
         raise ValueError("Storage projection period_years must be positive.")
 
-    limit_activity = db_encoded["LimitActivity"]
-    db_encoded["LimitActivity"] = limit_activity.loc[
+    limit_activity = db_encoded["limit_activity"]
+    db_encoded["limit_activity"] = limit_activity.loc[
         limit_activity["tech_or_group"] != "CO2_INJECT"
     ].copy()
 
@@ -3021,8 +3380,8 @@ def rebuild_storage_activity_limit(
             "is 'minimum_cumulative_activity'."
         )
 
-    storage_processes = db_encoded["Efficiency"].loc[
-        db_encoded["Efficiency"]["tech"] == "CO2_INJECT"
+    storage_processes = db_encoded["efficiency"].loc[
+        db_encoded["efficiency"]["tech"] == "CO2_INJECT"
     ]
     if storage_processes.empty:
         raise ValueError(
@@ -3053,15 +3412,15 @@ def rebuild_storage_activity_limit(
     }
     storage_limit = pd.DataFrame(
         [row],
-        columns=db_encoded["LimitActivity"].columns,
+        columns=db_encoded["limit_activity"].columns,
     )
-    db_encoded["LimitActivity"] = pd.concat(
-        [db_encoded["LimitActivity"], storage_limit],
+    db_encoded["limit_activity"] = pd.concat(
+        [db_encoded["limit_activity"], storage_limit],
         ignore_index=True,
     )
 
-    encoded = db_encoded["LimitActivity"].loc[
-        db_encoded["LimitActivity"]["tech_or_group"] == "CO2_INJECT"
+    encoded = db_encoded["limit_activity"].loc[
+        db_encoded["limit_activity"]["tech_or_group"] == "CO2_INJECT"
     ]
     assert len(encoded) == 1
     assert encoded.iloc[0]["region"] == "global"
@@ -3076,189 +3435,20 @@ def rebuild_storage_activity_limit(
     )
 
 
-def gen_efficiencies_with_legacy_gasoline(
-    gen_efficiencies_raw: pd.DataFrame,
-    enabled: bool,
-) -> pd.DataFrame:
-    """Return ``gen_efficiencies_raw``, optionally including ``GSL_EXISTING``.
-
-    ``GSL_EXISTING`` is never declared in the committed
-    ``generation_efficiency.csv`` because it must only be reachable when
-    ``[legacy_gasoline].enabled`` is true in ``registry/model.toml``; adding it
-    unconditionally would make free, uncapped gasoline available in every
-    build. When enabled, its row is appended in memory so it flows through
-    :func:`rebuild_node_efficiency` exactly like every other node technology,
-    restricted to positive-demand regions via
-    ``GASOLINE_DEMAND_RESTRICTED_TECHS``.
-
-    Parameters
-    ----------
-    gen_efficiencies_raw : pd.DataFrame
-        Raw node technology efficiency table loaded from
-        ``generation_efficiency.csv``.
-    enabled : bool
-        Whether the legacy gasoline supply technology is enabled for this
-        build.
-
-    Returns
-    -------
-    pd.DataFrame
-        ``gen_efficiencies_raw`` unchanged when disabled, otherwise with the
-        ``GSL_EXISTING`` efficiency row appended.
-    """
-
-    if not enabled:
-        return gen_efficiencies_raw
-
-    legacy_row = pd.DataFrame([LEGACY_GASOLINE_EFFICIENCY_ROW])
-    return pd.concat(
-        [gen_efficiencies_raw, legacy_row],
-        ignore_index=True,
-    )
-
-
-def rebuild_legacy_gasoline_activity_limit(
-    db_encoded: dict[str, pd.DataFrame],
-    site_attributes: pd.DataFrame,
-    enabled: bool,
-    years_of_demand: float,
-    model_period: int,
-    period_years: int,
-) -> None:
-    """Rebuild the optional per-node existing ("legacy") gasoline supply cap.
-
-    ``GSL_EXISTING`` represents gasoline already available at a demand node
-    (e.g. already in the tank at the point of sale), fully decoupled from the
-    CO2-capture / e-fuel synthesis chain. Its Efficiency rows are added
-    conditionally by :func:`gen_efficiencies_with_legacy_gasoline` ahead of
-    :func:`rebuild_node_efficiency`; this function rebuilds only its per-node
-    ``LimitActivity`` upper bound, which is what actually keeps the
-    technology's free ``ethos`` input from supplying unlimited gasoline.
-
-    ``years_of_demand`` is a whole-period assumption (equivalent years of a
-    node's annual gasoline demand already available as existing supply). It is
-    converted to Temoa's annual ``LimitActivity`` value the same way the
-    geological-storage floor is: divided by the model-period duration.
-
-    The input database dictionary is modified in place.
-
-    Parameters
-    ----------
-    db_encoded : dict[str, pd.DataFrame]
-        Mutable encoded database table dictionary being rebuilt for the
-        selected geospatial schema.
-    site_attributes : pd.DataFrame
-        Node-level snapped site attributes containing ``region`` and
-        ``demand`` columns.
-    enabled : bool
-        Whether the legacy gasoline supply technology is enabled for this
-        build.
-    years_of_demand : float
-        Equivalent years of a node's annual gasoline demand assumed already
-        available as existing legacy supply. Must be positive when ``enabled``
-        is true and exactly 0 when ``enabled`` is false.
-    model_period : int
-        Sole optimization-period label.
-    period_years : int
-        Duration, in years, of the modeled period.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    ValueError
-        If ``years_of_demand`` is inconsistent with ``enabled``, or if
-        ``period_years`` is not positive.
-    """
-
-    db_encoded["LimitActivity"] = db_encoded["LimitActivity"].loc[
-        db_encoded["LimitActivity"]["tech_or_group"] != LEGACY_GASOLINE_TECH
-    ].copy()
-
-    if not enabled:
-        if years_of_demand != 0:
-            raise ValueError(
-                "Legacy gasoline years_of_demand must be zero when disabled."
-            )
-        print("Legacy gasoline supply (GSL_EXISTING): disabled")
-        return
-
-    if years_of_demand <= 0:
-        raise ValueError(
-            "Legacy gasoline years_of_demand must be positive when enabled."
-        )
-    if period_years <= 0:
-        raise ValueError(
-            "Legacy gasoline projection period_years must be positive."
-        )
-
-    demand_nodes = site_attributes.loc[
-        site_attributes["demand"] > 0,
-        ["region", "demand"],
-    ].reset_index(drop=True)
-
-    if demand_nodes.empty:
-        raise ValueError(
-            "Legacy gasoline supply was enabled, but no selected graph node "
-            "has positive gasoline demand."
-        )
-
-    annual_equivalent = years_of_demand * demand_nodes["demand"] / period_years
-
-    legacy_limit = pd.DataFrame(
-        {
-            "region": demand_nodes["region"],
-            "period": model_period,
-            "tech_or_group": LEGACY_GASOLINE_TECH,
-            "operator": "le",
-            "activity": annual_equivalent,
-            "units": "t/year",
-            "notes": (
-                f"Annual equivalent of {years_of_demand:g} years of node "
-                "gasoline demand assumed as existing legacy supply, spread "
-                f"over the {period_years}-year model period"
-            ),
-            "data_source": None,
-            "dq_cred": None,
-            "dq_geog": None,
-            "dq_struc": None,
-            "dq_tech": None,
-            "dq_time": None,
-            "data_id": DATA_ID,
-        }
-    )
-
-    db_encoded["LimitActivity"] = pd.concat(
-        [db_encoded["LimitActivity"], legacy_limit],
-        ignore_index=True,
-    )
-
-    encoded = db_encoded["LimitActivity"].loc[
-        db_encoded["LimitActivity"]["tech_or_group"] == LEGACY_GASOLINE_TECH
-    ]
-    assert len(encoded) == len(demand_nodes)
-    assert (encoded["operator"] == "le").all()
-    assert set(encoded["region"]) == set(demand_nodes["region"])
-
-    print(
-        "Legacy gasoline supply (GSL_EXISTING): enabled "
-        f"({years_of_demand:g} years of node demand; "
-        f"{len(legacy_limit):,} node caps)"
-    )
-
-
 def rebuild_node_costs(
     db_encoded: dict[str, pd.DataFrame],
     site_attributes: pd.DataFrame,
     model_period: int,
-) -> None:
+    gasoline_prices: pd.DataFrame,
+    model_end_year: int,
+) -> pd.DataFrame:
     """Rebuild node-level cost tables from snapped site attributes.
 
     This function replaces existing node-level ``CostVariable`` rows for
     selected technologies with geospatially assigned costs for electricity
-    generation, CO2 capture, and backup gasoline supply. It also replaces
+    generation, CO2 capture, and backup gasoline supply. Backup gasoline costs
+    are restricted to positive-demand regions so every cost row corresponds to
+    a process defined by the TEMOA v4 efficiency index. It also replaces
     existing node-level ``CostInvest`` rows for electricity generation and CO2
     capture with fixed investment-cost assumptions for every selected graph
     node.
@@ -3271,13 +3461,22 @@ def rebuild_node_costs(
         Mutable encoded database table dictionary being rebuilt for the selected
         geospatial schema.
     site_attributes : pd.DataFrame
-        Node-level snapped site attributes containing ``region``, ``LCOE``, and
-        ``co2_cost`` columns.
+        Node-level attributes containing region, province, demand, LCOE and
+        CO2 capture cost. Province comes from the Silver demand mapping.
+    gasoline_prices : pd.DataFrame
+        Validated Silver province-period gasoline prices in CAD2020/t gasoline.
+    model_end_year : int
+        Exclusive period boundary, also the selected EIA endpoint-price year.
 
     Returns
     -------
-    None
+    pd.DataFrame
+        Demand-region gasoline price audit, including source and proxy metadata.
     """
+    gasoline_audit = map_conventional_prices(
+        site_attributes, gasoline_prices, model_period, model_end_year,
+    )
+
     node_costvariable = pd.concat(
         [
             pd.DataFrame(
@@ -3316,33 +3515,16 @@ def rebuild_node_costs(
                     "data_id": DATA_ID,
                 }
             ),
-            pd.DataFrame(
-                {
-                    "region": site_attributes["region"],
-                    "period": model_period,
-                    "tech": "GSL_BACKUP",
-                    "vintage": model_period,
-                    "cost": 500000,
-                    "units": "M$/MWh",
-                    "notes": "Backup gasoline supply cost",
-                    "data_source": None,
-                    "dq_cred": None,
-                    "dq_geog": None,
-                    "dq_struc": None,
-                    "dq_tech": None,
-                    "dq_time": None,
-                    "data_id": DATA_ID,
-                }
-            ),
+            conventional_cost_rows(gasoline_audit, model_period, DATA_ID),
         ],
         ignore_index=True,
     )
 
-    db_encoded["CostVariable"] = db_encoded["CostVariable"].loc[
-        ~db_encoded["CostVariable"]["tech"].isin(NODE_COSTVARIABLE_TECHS)
+    db_encoded["cost_variable"] = db_encoded["cost_variable"].loc[
+        ~db_encoded["cost_variable"]["tech"].isin(NODE_COSTVARIABLE_TECHS)
     ].copy()
-    db_encoded["CostVariable"] = pd.concat(
-        [db_encoded["CostVariable"], node_costvariable],
+    db_encoded["cost_variable"] = pd.concat(
+        [db_encoded["cost_variable"], node_costvariable],
         ignore_index=True,
     )
 
@@ -3386,16 +3568,18 @@ def rebuild_node_costs(
         ignore_index=True,
     )
 
-    db_encoded["CostInvest"] = db_encoded["CostInvest"].loc[
-        ~db_encoded["CostInvest"]["tech"].isin(NODE_COSTINVEST_TECHS)
+    db_encoded["cost_invest"] = db_encoded["cost_invest"].loc[
+        ~db_encoded["cost_invest"]["tech"].isin(NODE_COSTINVEST_TECHS)
     ].copy()
-    db_encoded["CostInvest"] = pd.concat(
-        [db_encoded["CostInvest"], node_costinvest],
+    db_encoded["cost_invest"] = pd.concat(
+        [db_encoded["cost_invest"], node_costinvest],
         ignore_index=True,
     )
 
     print(f"Node CostVariable rows added: {len(node_costvariable):,}")
     print(f"Node CostInvest rows added: {len(node_costinvest):,}")
+
+    return gasoline_audit
 
 
 def build_input_split(
@@ -3518,12 +3702,15 @@ def rebuild_input_splits(
         model_period,
     )
 
-    db_encoded["LimitTechInputSplitAnnual"] = pd.concat(
+    db_encoded["limit_tech_input_split_annual"] = pd.concat(
         [gsl_input_split, metoh_input_split],
         ignore_index=True,
     )
 
-    print(f"LimitTechInputSplitAnnual rows: {len(db_encoded['LimitTechInputSplitAnnual']):,}")
+    print(
+        "LimitTechInputSplitAnnual rows: "
+        f"{len(db_encoded['limit_tech_input_split_annual']):,}"
+    )
 
 
 def rebuild_node_efficiency(
@@ -3538,8 +3725,8 @@ def rebuild_node_efficiency(
     the selected geospatial graph-node regions. Technology efficiencies are
     taken from ``gen_efficiencies_raw`` and expanded across the applicable node
     regions. Most technologies are assigned to all selected nodes, while
-    technologies in ``GASOLINE_DEMAND_RESTRICTED_TECHS`` (``GSL_BACKUP`` and
-    ``GSL_EXISTING``) are assigned only to regions with positive gasoline
+    technologies in ``GASOLINE_DEMAND_RESTRICTED_TECHS`` (``GSL_BACKUP``)
+    are assigned only to regions with positive gasoline
     demand.
 
     The function also adds ``GSL_DEMAND`` efficiency rows for regions with
@@ -3604,7 +3791,7 @@ def rebuild_node_efficiency(
 
     node_efficiency = pd.concat(efficiency_rows, ignore_index=True)
 
-    demand_regions = db_encoded["Demand"]["region"].drop_duplicates().reset_index(drop=True)
+    demand_regions = db_encoded["demand"]["region"].drop_duplicates().reset_index(drop=True)
 
     gsl_demand_efficiency = pd.DataFrame(
         {
@@ -3632,23 +3819,23 @@ def rebuild_node_efficiency(
 
     node_efficiency_techs = set(node_efficiency["tech"])
 
-    db_encoded["Efficiency"] = db_encoded["Efficiency"].loc[
-        (~db_encoded["Efficiency"]["tech"].isin(node_efficiency_techs))
-        & (~db_encoded["Efficiency"]["region"].astype(str).str.contains("-", regex=False))
+    db_encoded["efficiency"] = db_encoded["efficiency"].loc[
+        (~db_encoded["efficiency"]["tech"].isin(node_efficiency_techs))
+        & (~db_encoded["efficiency"]["region"].astype(str).str.contains("-", regex=False))
     ].copy()
 
-    db_encoded["Efficiency"] = pd.concat(
-        [db_encoded["Efficiency"], node_efficiency],
+    db_encoded["efficiency"] = pd.concat(
+        [db_encoded["efficiency"], node_efficiency],
         ignore_index=True,
     )
 
-    assert set(db_encoded["Demand"]["region"]) == set(
-        db_encoded["Efficiency"].loc[
-            db_encoded["Efficiency"]["tech"] == "GSL_DEMAND",
+    assert set(db_encoded["demand"]["region"]) == set(
+        db_encoded["efficiency"].loc[
+            db_encoded["efficiency"]["tech"] == "GSL_DEMAND",
             "region",
         ]
     )
-    assert not db_encoded["Efficiency"]["region"].astype(str).str.contains("-", regex=False).any()
+    assert not db_encoded["efficiency"]["region"].astype(str).str.contains("-", regex=False).any()
 
     print(f"Node Efficiency rows added: {len(node_efficiency):,}")
 
@@ -3677,7 +3864,7 @@ def rebuild_storage_efficiency(
     Returns
     -------
     None
-        ``db_encoded["Efficiency"]`` is modified in place.
+        ``db_encoded["efficiency"]`` is modified in place.
 
     Raises
     ------
@@ -3717,6 +3904,7 @@ def rebuild_storage_efficiency(
             "vintage": model_period,
             "output_comm": "co2_stored",
             "efficiency": 1.0,
+            "units": None,
             "notes": (
                 "CO2 injection availability derived from mapped geological "
                 "storage evidence"
@@ -3731,24 +3919,24 @@ def rebuild_storage_efficiency(
         }
     )
     storage_efficiency = storage_efficiency[
-        db_encoded["Efficiency"].columns
+        db_encoded["efficiency"].columns
     ].copy()
 
-    existing_efficiency = db_encoded["Efficiency"].loc[
-        db_encoded["Efficiency"]["tech"] != "CO2_INJECT"
+    existing_efficiency = db_encoded["efficiency"].loc[
+        db_encoded["efficiency"]["tech"] != "CO2_INJECT"
     ].copy()
     if existing_efficiency.empty:
-        db_encoded["Efficiency"] = storage_efficiency.copy()
+        db_encoded["efficiency"] = storage_efficiency.copy()
     elif storage_efficiency.empty:
-        db_encoded["Efficiency"] = existing_efficiency
+        db_encoded["efficiency"] = existing_efficiency
     else:
-        db_encoded["Efficiency"] = pd.concat(
+        db_encoded["efficiency"] = pd.concat(
             [existing_efficiency, storage_efficiency],
             ignore_index=True,
         )
 
-    encoded_storage = db_encoded["Efficiency"].loc[
-        db_encoded["Efficiency"]["tech"] == "CO2_INJECT"
+    encoded_storage = db_encoded["efficiency"].loc[
+        db_encoded["efficiency"]["tech"] == "CO2_INJECT"
     ]
     expected_regions = set(eligible_regions)
     assert len(encoded_storage) == len(expected_regions)
@@ -3762,54 +3950,54 @@ def rebuild_storage_efficiency(
 
 
 # =============================================================================
-# ETLSegment and transport table rebuilds
+# EOS investment-cost and transport table rebuilds
 # =============================================================================
 
 
-def build_etl_curve(
+def build_eos_investment_curve(
     tech: str,
-    resolution: int = ETL_RESOLUTION,
-    spacing: str = ETL_SPACING,
+    resolution: int = EOS_RESOLUTION,
+    spacing: str = EOS_SPACING,
 ) -> pd.DataFrame:
-    """Build topology-free ETLSegment cost-curve rows for one technology.
+    """Build EOS investment-cost curve rows for one technology.
 
     This function generates capacity segments and cumulative cost bounds for a
-    single technology using the configured ETL cost-curve parameters. It mirrors
+    single technology using the configured EOS investment cost-curve parameters. It mirrors
     the legacy ``model_rules.invest_costs`` curve-generation logic, but does
     not assign the curve to any node or edge regions. Region assignment is
-    handled later by ``assign_etl_curve_to_regions`` using the selected
+    handled later by ``assign_eos_investment_curve_to_regions`` using the selected
     geospatial graph topology.
 
     Parameters
     ----------
     tech : str
-        Technology or technology group to build ETLSegment rows for.
-    resolution : int, default ETL_RESOLUTION
+        Technology or technology group to build EOS investment rows for.
+    resolution : int, default EOS_RESOLUTION
         Number of capacity breakpoints used to define the piecewise curve.
         Must be at least 2.
-    spacing : str, default ETL_SPACING
+    spacing : str, default EOS_SPACING
         Capacity breakpoint spacing method. Must be either ``"log"`` or
         ``"linear"``.
 
     Returns
     -------
     pd.DataFrame
-        Topology-free ETLSegment rows containing segment capacity bounds,
+        Topology-free EOS investment rows containing segment capacity bounds,
         cumulative cost bounds, technology name, segment index, and data ID.
 
     Raises
     ------
     ValueError
-        If the technology has no configured ETL cost parameters, if resolution
+        If the technology has no configured EOS investment cost parameters, if resolution
         is less than 2, if curve parameters are invalid, or if spacing is not
         ``"log"`` or ``"linear"``.
     """
-    if tech not in ETL_COST_PARAMETERS:
-        raise ValueError(f"Missing ETL cost parameters for {tech}.")
+    if tech not in EOS_INVESTMENT_COST_PARAMETERS:
+        raise ValueError(f"Missing EOS investment cost parameters for {tech}.")
     if resolution < 2:
-        raise ValueError("ETL resolution must be at least 2.")
+        raise ValueError("EOS resolution must be at least 2.")
 
-    params = ETL_COST_PARAMETERS[tech]
+    params = EOS_INVESTMENT_COST_PARAMETERS[tech]
     a = float(params["a"])
     b = float(params["b"])
     upper_vol = float(params["upper_vol"])
@@ -3835,39 +4023,38 @@ def build_etl_curve(
         )
     else:
         raise ValueError(
-            "ETL spacing must be 'log' or 'linear'."
+            "EOS spacing must be 'log' or 'linear'."
         )
 
-    cap_lower = edges[:-1]
-    cap_upper = edges[1:]
+    capacity_lower = edges[:-1]
+    capacity_upper = edges[1:]
 
     def antiderivative(q: float) -> float:
         return (a / (b + 1.0)) * (q ** (b + 1.0))
 
-    cost_lower = [antiderivative(q) for q in cap_lower]
-    cost_upper = [antiderivative(q) for q in cap_upper]
+    cost_lower = [antiderivative(q) for q in capacity_lower]
+    cost_upper = [antiderivative(q) for q in capacity_upper]
 
     return pd.DataFrame(
         {
             "tech_or_group": tech,
-            "segment": range(len(cap_lower)),
-            "cap_lower": cap_lower,
-            "cap_upper": cap_upper,
+            "segment": range(len(capacity_lower)),
+            "capacity_lower": capacity_lower,
+            "capacity_upper": capacity_upper,
             "cost_lower": cost_lower,
             "cost_upper": cost_upper,
-            "data_id": DATA_ID,
         }
     )
 
 
-def assign_etl_curve_to_regions(
+def assign_eos_investment_curve_to_regions(
     regions: pd.Series,
     tech: str,
     distance_factor: pd.Series | None = None,
 ) -> pd.DataFrame:
-    """Assign one ETLSegment cost curve to selected regions.
+    """Assign one EOS investment-cost curve to selected regions.
 
-    This function cross-joins the topology-free ETL curve for one technology
+    This function cross-joins the topology-free EOS investment curve for one technology
     onto a set of node or edge region IDs. When ``distance_factor`` is provided,
     the curve's cost bounds are scaled by region-specific distance factors,
     allowing edge infrastructure costs to vary with graph-edge length.
@@ -3875,9 +4062,9 @@ def assign_etl_curve_to_regions(
     Parameters
     ----------
     regions : pd.Series
-        Node or edge region IDs that should receive the ETLSegment curve.
+        Node or edge region IDs that should receive the EOS curve.
     tech : str
-        Technology or technology group whose ETL curve should be assigned.
+        Technology or technology group whose EOS investment curve should be assigned.
     distance_factor : pd.Series | None, default None
         Optional multiplicative scaling factor for ``cost_lower`` and
         ``cost_upper``. Must align positionally with ``regions``.
@@ -3885,7 +4072,7 @@ def assign_etl_curve_to_regions(
     Returns
     -------
     pd.DataFrame
-        Region-specific ETLSegment rows for the selected technology.
+        Region-specific EOS investment rows for the selected technology.
 
     Raises
     ------
@@ -3894,7 +4081,7 @@ def assign_etl_curve_to_regions(
         missing a scaling factor.
     """
     region_frame = pd.DataFrame({"region": regions.reset_index(drop=True), "key": 1})
-    curve = build_etl_curve(tech).copy()
+    curve = build_eos_investment_curve(tech).copy()
     curve["key"] = 1
 
     out = region_frame.merge(curve, on="key").drop(columns="key")
@@ -3908,7 +4095,7 @@ def assign_etl_curve_to_regions(
         )
         out = out.merge(factor_frame, on="region", how="left")
         if out["distance_factor"].isna().any():
-            raise ValueError(f"Missing distance scaling factor for {tech} ETL rows.")
+            raise ValueError(f"Missing distance scaling factor for {tech} EOS rows.")
         out["cost_lower"] = out["cost_lower"] * out["distance_factor"]
         out["cost_upper"] = out["cost_upper"] * out["distance_factor"]
         out = out.drop(columns="distance_factor")
@@ -3918,21 +4105,66 @@ def assign_etl_curve_to_regions(
             "region",
             "tech_or_group",
             "segment",
-            "cap_lower",
-            "cap_upper",
+            "capacity_lower",
+            "capacity_upper",
             "cost_lower",
             "cost_upper",
-            "data_id",
         ]
     ].copy()
 
 
-def build_legacy_etl_segments(
+def canonicalize_capacity_cost_links(
+    links: pd.DataFrame,
+    distance_column: str,
+) -> pd.DataFrame:
+    """Return one canonical cost owner for each bidirectional corridor.
+
+    Pipeline and transmission capacity is shared by both directed exchange-region
+    identifiers. Capacity-driven EOS investment cost must therefore be attached to
+    only one orientation, while directional efficiency and operating-cost rows remain
+    unchanged.
+    """
+    required_columns = {"canoe_region", distance_column}
+    missing_columns = required_columns - set(links.columns)
+    if missing_columns:
+        raise ValueError(
+            "Capacity-cost links are missing required columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+    canonical = links[["canoe_region", distance_column]].copy()
+    endpoints = canonical["canoe_region"].astype(str).str.split("-", expand=True)
+    if endpoints.shape[1] != 2 or endpoints.isna().any(axis=None):
+        raise ValueError(
+            "Capacity-cost exchange regions must contain exactly two endpoints."
+        )
+
+    canonical["region"] = endpoints.apply(
+        lambda row: "-".join(sorted((str(row.iloc[0]), str(row.iloc[1])))),
+        axis=1,
+    )
+    distance_counts = canonical.groupby("region")[distance_column].nunique(dropna=False)
+    inconsistent_regions = distance_counts[distance_counts != 1].index.tolist()
+    if inconsistent_regions:
+        raise ValueError(
+            "Reverse orientations have inconsistent capacity-cost distances for "
+            f"corridors: {inconsistent_regions[:10]}"
+        )
+
+    return (
+        canonical[["region", distance_column]]
+        .drop_duplicates(subset=["region"])
+        .sort_values("region")
+        .reset_index(drop=True)
+    )
+
+
+def build_legacy_eos_investment_curves(
     site_attributes: pd.DataFrame,
     canonical: CanonicalLinks,
     specs: TechSpecs,
 ) -> pd.DataFrame:
-    """Build legacy ETLSegment rows for plants and electricity transmission.
+    """Build legacy-derived EOS investment rows for plants and transmission.
 
     Piecewise investment-cost curves are assigned to every selected graph node for
     the legacy plant technologies in ``PLANT_TECHS``. Electricity-transmission
@@ -3956,87 +4188,137 @@ def build_legacy_etl_segments(
     Returns
     -------
     pd.DataFrame
-        Combined legacy ETLSegment rows for plant and electricity-transmission
+        Combined legacy-derived EOS investment rows for plant and transmission
         technologies.
 
     Raises
     ------
     ValueError
         If the mean reference edge distance is missing or non-positive, or if a
-        transmission technology lacks legacy ETL cost parameters.
+        transmission technology lacks legacy EOS investment cost parameters.
     """
 
-    plant_etl_rows = [
-        assign_etl_curve_to_regions(
+    plant_eos_rows = [
+        assign_eos_investment_curve_to_regions(
             regions=site_attributes["region"],
             tech=tech,
         )
         for tech in sorted(PLANT_TECHS)
     ]
-    plant_etl = pd.concat(plant_etl_rows, ignore_index=True)
+    plant_eos = pd.concat(plant_eos_rows, ignore_index=True)
 
     reference_distance_km = canonical.pipeline_links["distance_km"].mean()
     if pd.isna(reference_distance_km) or reference_distance_km <= 0:
         raise ValueError(
-            "Cannot scale legacy ETL costs because the reference "
+            "Cannot scale legacy EOS investment costs because the reference "
             "graph-edge distance is invalid."
         )
 
     print(
-        "Reference distance for legacy ETLSegment cost scaling: "
+        "Reference distance for legacy-derived EOS investment cost scaling: "
         f"{reference_distance_km:.2f} km"
     )
 
-    edge_frame = (
-        canonical.pipeline_links[["canoe_region", "distance_km"]]
-        .rename(columns={"canoe_region": "region"})
-        .copy()
+    edge_frame = canonicalize_capacity_cost_links(
+        canonical.pipeline_links,
+        "distance_km",
     )
     distance_factor = edge_frame["distance_km"] / reference_distance_km
 
-    edge_etl_rows: list[pd.DataFrame] = []
+    edge_eos_rows: list[pd.DataFrame] = []
     for tech in (
         specs.transmission_tech_specs["tech"]
         .drop_duplicates()
         .sort_values()
     ):
-        if tech not in ETL_COST_PARAMETERS:
+        if tech not in EOS_INVESTMENT_COST_PARAMETERS:
             raise ValueError(
-                "Missing legacy ETL cost parameters for transport "
+                "Missing legacy EOS investment cost parameters for transport "
                 f"technology: {tech}"
             )
 
-        edge_etl_rows.append(
-            assign_etl_curve_to_regions(
+        edge_eos_rows.append(
+            assign_eos_investment_curve_to_regions(
                 regions=edge_frame["region"],
                 tech=tech,
                 distance_factor=distance_factor,
             )
         )
 
-    edge_etl = (
-        pd.concat(edge_etl_rows, ignore_index=True)
-        if edge_etl_rows
-        else pd.DataFrame(columns=plant_etl.columns)
+    edge_eos = (
+        pd.concat(edge_eos_rows, ignore_index=True)
+        if edge_eos_rows
+        else pd.DataFrame(columns=plant_eos.columns)
     )
 
-    legacy_etl = pd.concat([plant_etl, edge_etl], ignore_index=True)
+    legacy_eos = pd.concat([plant_eos, edge_eos], ignore_index=True)
 
-    print(f"Legacy plant ETLSegment rows: {len(plant_etl):,}")
-    print(f"Legacy transmission ETLSegment rows: {len(edge_etl):,}")
+    print(f"Legacy-derived plant EOS investment rows: {len(plant_eos):,}")
+    print(f"Legacy-derived transmission EOS investment rows: {len(edge_eos):,}")
 
-    return legacy_etl
+    return legacy_eos
 
 
-def build_generalized_pipeline_etl_segments(
+def stack_pipeline_eos_template(
+    eos_template: pd.DataFrame,
+    stack_count: int,
+) -> pd.DataFrame:
+    """Tile a complete pipeline EOS curve end-to-end.
+
+    Each additional copy is offset by the original curve's terminal capacity
+    and cumulative cost. The result remains one continuous piecewise-linear
+    cumulative cost curve, so it uses the existing TEMOA EOS formulation while
+    raising the capacity ceiling by ``stack_count``.
+    """
+
+    if isinstance(stack_count, bool) or not isinstance(stack_count, int):
+        raise ValueError("Pipeline EOS stack_count must be an integer.")
+    if stack_count < 1:
+        raise ValueError("Pipeline EOS stack_count must be at least 1.")
+    if eos_template.empty:
+        raise ValueError("Cannot stack an empty pipeline EOS template.")
+
+    template = eos_template.sort_values("segment").reset_index(drop=True).copy()
+    capacity_offset = float(template["capacity_upper"].iloc[-1])
+    cost_offset = float(template["cost_upper_per_km"].iloc[-1])
+    if capacity_offset <= 0 or cost_offset <= 0:
+        raise ValueError(
+            "Pipeline EOS terminal capacity and cost must be positive."
+        )
+
+    copies: list[pd.DataFrame] = []
+    segment_count = len(template)
+    for copy_index in range(stack_count):
+        curve_copy = template.copy()
+        curve_copy["segment"] = (
+            curve_copy["segment"].astype(int)
+            + copy_index * segment_count
+        )
+        curve_copy["capacity_lower"] += copy_index * capacity_offset
+        curve_copy["capacity_upper"] += copy_index * capacity_offset
+        curve_copy["cost_lower_per_km"] += copy_index * cost_offset
+        curve_copy["cost_upper_per_km"] += copy_index * cost_offset
+        copies.append(curve_copy)
+
+    return pd.concat(copies, ignore_index=True)
+
+
+def build_generalized_pipeline_eos_investment_curves(
     pipeline_links: pd.DataFrame,
     pipeline_tech_specs: pd.DataFrame,
-    etl_template: pd.DataFrame,
+    eos_template: pd.DataFrame,
+    eos_stack_counts: dict[str, int] | None = None,
+    no_row_eos_template: pd.DataFrame | None = None,
+    row_cost_model: str = "none",
+    row_penalty_policy: str = "retain",
+    row_capex_multiplier: float = 0.7,
+    row_technologies: tuple[str, ...] = ("CO2_PIPE", "GSL_PIPE", "H2_PIPE", "METOH_PIPE"),
 ) -> pd.DataFrame:
-    """Map the generalized H2-derived pipeline ETLSegment curve to all links.
+    """Map the generalized H2-derived pipeline EOS investment curve to all links.
 
-    The topology-free ETLSegment template is replicated across every canonical
-    pipeline edge and every configured pipeline technology. Template technology
+    The topology-free EOS investment template is replicated across one canonical
+    orientation of every capacity-tied corridor and every configured pipeline
+    technology. Template technology
     labels are replaced with the target pipeline technology, while per-kilometre
     lower and upper CAPEX bounds are multiplied by each edge's distance to produce
     link-specific investment-cost segments.
@@ -4052,33 +4334,32 @@ def build_generalized_pipeline_etl_segments(
     pipeline_tech_specs : pd.DataFrame
         Pipeline technology specifications containing the canonical ``tech``
         identifiers to which the generalized cost curve will be applied.
-    etl_template : pd.DataFrame
-        Validated topology-free H2 pipeline ETLSegment template containing segment
+    eos_template : pd.DataFrame
+        Validated topology-free H2 pipeline EOS investment template containing segment
         capacity bounds, per-kilometre CAPEX bounds, and provenance metadata.
 
     Returns
     -------
     pd.DataFrame
-        Link-specific ETLSegment rows for every pipeline technology, graph edge,
+        Link-specific EOS investment rows for every pipeline technology, graph edge,
         and template segment.
 
     Raises
     ------
     ValueError
         If no pipeline links or technologies are available, the mapped row count
-        differs from the expected Cartesian product, or duplicate ETLSegment keys
+        differs from the expected Cartesian product, or duplicate EOS segment keys
         are produced.
     """
 
-    edge_frame = (
-        pipeline_links[["canoe_region", "pipeline_capex_distance_km"]]
-        .rename(columns={"canoe_region": "region"})
-        .copy()
+    edge_frame = canonicalize_capacity_cost_links(
+        pipeline_links,
+        "pipeline_capex_distance_km",
     )
     if edge_frame.empty:
         raise ValueError("No canonical pipeline links are available.")
 
-    template = etl_template.sort_values("segment").reset_index(drop=True).copy()
+    template = eos_template.sort_values("segment").reset_index(drop=True).copy()
     pipeline_techs = (
         pipeline_tech_specs["tech"]
         .drop_duplicates()
@@ -4088,9 +4369,28 @@ def build_generalized_pipeline_etl_segments(
     if not pipeline_techs:
         raise ValueError("No pipeline technologies are available for cost mapping.")
 
+    if eos_stack_counts is None:
+        stack_counts = {tech: 1 for tech in pipeline_techs}
+    else:
+        missing_stack_counts = sorted(set(pipeline_techs) - set(eos_stack_counts))
+        if missing_stack_counts:
+            raise ValueError(
+                "Missing pipeline EOS stack counts for technologies: "
+                f"{missing_stack_counts}."
+            )
+        stack_counts = eos_stack_counts
+
+    from geocanoe.schema.row_costs import validate_curve_pair, row_link_lookup, apply_row_curve
+    if row_cost_model != "none":
+        row_link_lookup(pipeline_links)  # Reject asymmetric/missing evidence even if no technology is selected.
+    if row_cost_model == "no_row_curve":
+        validate_curve_pair(template, no_row_eos_template)
     mapped_rows: list[pd.DataFrame] = []
     for tech in pipeline_techs:
-        tech_template = template.copy()
+        tech_template = stack_pipeline_eos_template(
+            template,
+            stack_counts[tech],
+        )
         tech_template["tech_or_group"] = tech
 
         edge_work = edge_frame.copy()
@@ -4100,6 +4400,9 @@ def build_generalized_pipeline_etl_segments(
             edge_work.merge(tech_template, on="_join_key", how="inner")
             .drop(columns="_join_key")
         )
+        if row_cost_model != "none" and tech in row_technologies:
+            mapped = apply_row_curve(mapped, pipeline_links, no_row_eos_template,
+                                     stack_counts[tech], row_cost_model, row_penalty_policy, row_capex_multiplier)
         mapped["cost_lower"] = (
             mapped["cost_lower_per_km"]
             * mapped["pipeline_capex_distance_km"]
@@ -4110,58 +4413,67 @@ def build_generalized_pipeline_etl_segments(
         )
         mapped_rows.append(
             mapped[[
-                "region", "tech_or_group", "segment", "cap_lower",
-                "cap_upper", "cost_lower", "cost_upper", "data_id",
+                "region", "tech_or_group", "segment", "capacity_lower",
+                "capacity_upper", "cost_lower", "cost_upper",
             ]].copy()
         )
 
     output = pd.concat(mapped_rows, ignore_index=True)
-    expected_rows = len(edge_frame) * len(template) * len(pipeline_techs)
+    expected_rows = len(edge_frame) * len(template) * sum(
+        stack_counts[tech] for tech in pipeline_techs
+    )
     if len(output) != expected_rows:
         raise ValueError(
-            "Generalized pipeline ETLSegment mapping produced an unexpected "
+            "Generalized pipeline EOS investment mapping produced an unexpected "
             f"row count: expected {expected_rows:,}, found {len(output):,}."
         )
     if output[["region", "tech_or_group", "segment"]].duplicated().any():
-        raise ValueError("Generalized pipeline ETLSegment mapping produced duplicate keys.")
+        raise ValueError("Generalized pipeline EOS investment mapping produced duplicate keys.")
 
-    print(f"Generalized pipeline ETLSegment rows: {len(output):,}")
+    print(f"Generalized pipeline EOS investment rows: {len(output):,}")
     return output
 
 
-def rebuild_etl_segments(
+def rebuild_cost_invest_eos(
     db_encoded: dict[str, pd.DataFrame],
     site_attributes: pd.DataFrame,
     canonical: CanonicalLinks,
     specs: TechSpecs,
-    h2_etlsegment_template: pd.DataFrame,
+    h2_eos_template: pd.DataFrame,
+    pipeline_eos_stack_counts: dict[str, int],
+    no_row_eos_template: pd.DataFrame | None = None,
+    row_cost_model: str = "none",
+    row_penalty_policy: str = "retain",
+    row_capex_multiplier: float = 0.7,
+    row_technologies: tuple[str, ...] = ("CO2_PIPE", "GSL_PIPE", "H2_PIPE", "METOH_PIPE"),
 ) -> None:
-    """Rebuild the complete ETLSegment table for the encoded schema.
+    """Rebuild the TEMOA v4 EOS investment-cost table.
 
     Legacy plant and electricity-transmission segments are generated from the
     existing analytical cost curves, while pipeline segments are generated from
-    the generalized H2-derived ETLSegment template. The two components are combined
-    and replace the existing CANOE/TEMOA ``ETLSegment`` table.
+    the generalized H2-derived EOS investment template. The two components
+    are combined and translated into the EOS extension's
+    ``cost_invest_eos`` contract.
 
     The assembled table is checked for duplicate primary keys. Edge-region entries
     must belong to the canonical pipeline topology, and truck technologies are
-    explicitly prohibited from receiving ETLSegment rows because their costs are
+    explicitly prohibited from receiving EOS investment rows because their costs are
     represented outside the piecewise investment-cost formulation.
 
     Parameters
     ----------
     db_encoded : dict[str, pd.DataFrame]
         Mutable mapping of CANOE/TEMOA table names to encoded DataFrames. The
-        existing ``ETLSegment`` table is replaced in place.
+        ``cost_invest_eos`` table is replaced in place.
     site_attributes : pd.DataFrame
-        Node-level site table used to assign legacy plant ETL curves.
+        Node-level site table used to assign legacy plant EOS investment curves.
     canonical : CanonicalLinks
         Canonical node and edge topology used to validate encoded edge regions.
     specs : TechSpecs
         Canonical transport technology groups used to build transmission and
         pipeline segments and to exclude truck technologies.
-    h2_etlsegment_template : pd.DataFrame
-        Validated topology-free H2-derived pipeline ETLSegment template.
+    h2_eos_template : pd.DataFrame
+        Validated topology-free H2-derived pipeline segment template.
 
     Returns
     -------
@@ -4170,62 +4482,82 @@ def rebuild_etl_segments(
     Raises
     ------
     ValueError
-        If the assembled ETLSegment table contains duplicate region, technology,
+        If the assembled EOS table contains duplicate region, technology,
         and segment keys.
     AssertionError
         If an encoded edge region is outside the canonical pipeline topology or a
-        truck technology receives ETLSegment rows.
+        truck technology receives EOS investment rows.
     """
 
-    legacy_etl = build_legacy_etl_segments(
+    legacy_eos = build_legacy_eos_investment_curves(
         site_attributes=site_attributes,
         canonical=canonical,
         specs=specs,
     )
-    pipeline_etl = (
-        build_generalized_pipeline_etl_segments(
+    pipeline_eos = (
+        build_generalized_pipeline_eos_investment_curves(
             pipeline_links=canonical.pipeline_links,
             pipeline_tech_specs=specs.pipeline_tech_specs,
-            etl_template=h2_etlsegment_template,
+            eos_template=h2_eos_template,
+            eos_stack_counts=pipeline_eos_stack_counts,
+            no_row_eos_template=no_row_eos_template,
+            row_cost_model=row_cost_model, row_penalty_policy=row_penalty_policy,
+            row_capex_multiplier=row_capex_multiplier, row_technologies=row_technologies,
+
         )
         if specs.pipe_techs
-        else pd.DataFrame(columns=legacy_etl.columns)
+        else pd.DataFrame(columns=legacy_eos.columns)
     )
 
-    db_encoded["ETLSegment"] = pd.concat(
-        [legacy_etl, pipeline_etl],
+    cost_invest_eos = pd.concat(
+        [legacy_eos, pipeline_eos],
         ignore_index=True,
     )
+    cost_invest_eos["units"] = None
+    cost_invest_eos["notes"] = GENERALIZED_PIPELINE_COST_NOTE
+    db_encoded["cost_invest_eos"] = cost_invest_eos[
+        [
+            "region",
+            "tech_or_group",
+            "segment",
+            "capacity_lower",
+            "capacity_upper",
+            "cost_lower",
+            "cost_upper",
+            "units",
+            "notes",
+        ]
+    ].copy()
 
-    if db_encoded["ETLSegment"][
+    if db_encoded["cost_invest_eos"][
         ["region", "tech_or_group", "segment"]
     ].duplicated().any():
-        raise ValueError("Encoded ETLSegment table contains duplicate keys.")
+        raise ValueError("Encoded cost_invest_eos table contains duplicate keys.")
 
-    etl_edge_regions = set(
-        db_encoded["ETLSegment"].loc[
-            db_encoded["ETLSegment"]["region"]
+    eos_edge_regions = set(
+        db_encoded["cost_invest_eos"].loc[
+            db_encoded["cost_invest_eos"]["region"]
             .astype(str)
             .str.contains("-", regex=False),
             "region",
         ]
     )
-    invalid_etl_edge_regions = sorted(
-        etl_edge_regions - canonical.valid_pipeline_edge_regions
+    invalid_eos_edge_regions = sorted(
+        eos_edge_regions - canonical.valid_pipeline_edge_regions
     )
-    assert not invalid_etl_edge_regions, (
-        "ETLSegment contains invalid edge regions: "
-        f"{invalid_etl_edge_regions[:10]}"
+    assert not invalid_eos_edge_regions, (
+        "cost_invest_eos contains invalid edge regions: "
+        f"{invalid_eos_edge_regions[:10]}"
     )
 
-    truck_etl_rows = db_encoded["ETLSegment"].loc[
-        db_encoded["ETLSegment"]["tech_or_group"].isin(specs.truck_techs)
+    truck_eos_rows = db_encoded["cost_invest_eos"].loc[
+        db_encoded["cost_invest_eos"]["tech_or_group"].isin(specs.truck_techs)
     ]
-    assert truck_etl_rows.empty, (
-        "Truck technologies should not receive ETLSegment rows."
+    assert truck_eos_rows.empty, (
+        "Truck technologies should not receive EOS investment rows."
     )
 
-    print(f"Encoded ETLSegment rows: {len(db_encoded['ETLSegment']):,}")
+    print(f"Encoded EOS investment rows: {len(db_encoded['cost_invest_eos']):,}")
 
 
 def rebuild_technology_table(
@@ -4271,16 +4603,16 @@ def rebuild_technology_table(
     technology["flex"] = 0
     technology["data_id"] = DATA_ID
 
-    db_encoded["Technology"] = technology.copy()
+    db_encoded["technology"] = technology.copy()
 
-    assert specs.truck_techs.issubset(set(db_encoded["Technology"]["tech"])), (
+    assert specs.truck_techs.issubset(set(db_encoded["technology"]["tech"])), (
         "Truck technologies are missing from techs.csv."
     )
-    assert specs.pipe_techs.issubset(set(db_encoded["Technology"]["tech"])), (
+    assert specs.pipe_techs.issubset(set(db_encoded["technology"]["tech"])), (
         "Pipeline technologies are missing from techs.csv."
     )
 
-    print(f"Technology rows: {len(db_encoded['Technology']):,}")
+    print(f"Technology rows: {len(db_encoded['technology']):,}")
 
 
 def build_transport_efficiency(
@@ -4538,13 +4870,13 @@ def rebuild_transport_efficiency(
         model_period,
     )
 
-    db_encoded["Efficiency"] = db_encoded["Efficiency"].loc[
-        ~db_encoded["Efficiency"]["tech"].isin(specs.transport_techs)
+    db_encoded["efficiency"] = db_encoded["efficiency"].loc[
+        ~db_encoded["efficiency"]["tech"].isin(specs.transport_techs)
     ].copy()
 
-    db_encoded["Efficiency"] = pd.concat(
+    db_encoded["efficiency"] = pd.concat(
         [
-            db_encoded["Efficiency"],
+            db_encoded["efficiency"],
             pipeline_efficiency,
             truck_efficiency,
             transmission_efficiency,
@@ -4553,11 +4885,13 @@ def rebuild_transport_efficiency(
     )
 
     assert set(pipeline_efficiency["region"]) == (
-        canonical.valid_pipeline_edge_regions
+        canonical.valid_pipeline_edge_regions if specs.pipe_techs else set()
     )
-    assert set(truck_efficiency["region"]) == canonical.valid_road_edge_regions
+    assert set(truck_efficiency["region"]) == (
+        canonical.valid_road_edge_regions if specs.truck_techs else set()
+    )
     assert set(transmission_efficiency["region"]) == (
-        canonical.valid_pipeline_edge_regions
+        canonical.valid_pipeline_edge_regions if specs.trans_techs else set()
     )
 
     print(f"Pipeline Efficiency rows: {len(pipeline_efficiency):,}")
@@ -4629,20 +4963,22 @@ def rebuild_legacy_transport_costvariable(
         model_period,
     )
 
-    non_edge_costvariable = db_encoded["CostVariable"].loc[
-        ~db_encoded["CostVariable"]["region"]
+    non_edge_costvariable = db_encoded["cost_variable"].loc[
+        ~db_encoded["cost_variable"]["region"]
         .astype(str)
         .str.contains("-", regex=False)
     ].copy()
 
-    db_encoded["CostVariable"] = pd.concat(
+    db_encoded["cost_variable"] = pd.concat(
         [non_edge_costvariable, truck_costvariable, transmission_costvariable],
         ignore_index=True,
     )
 
-    assert set(truck_costvariable["region"]) == canonical.valid_road_edge_regions
+    assert set(truck_costvariable["region"]) == (
+        canonical.valid_road_edge_regions if specs.truck_techs else set()
+    )
     assert set(transmission_costvariable["region"]) == (
-        canonical.valid_pipeline_edge_regions
+        canonical.valid_pipeline_edge_regions if specs.trans_techs else set()
     )
 
     print(f"Truck CostVariable rows: {len(truck_costvariable):,}")
@@ -4822,18 +5158,18 @@ def rebuild_generalized_pipeline_opex(
     )
     pipeline_techs = set(pipeline_tech_specs["tech"].astype(str))
 
-    db_encoded["CostFixed"] = db_encoded["CostFixed"].loc[
-        ~db_encoded["CostFixed"]["tech"].isin(pipeline_techs)
+    db_encoded["cost_fixed"] = db_encoded["cost_fixed"].loc[
+        ~db_encoded["cost_fixed"]["tech"].isin(pipeline_techs)
     ].copy()
-    db_encoded["CostFixed"] = pd.concat(
-        [db_encoded["CostFixed"], pipeline_costfixed], ignore_index=True
+    db_encoded["cost_fixed"] = pd.concat(
+        [db_encoded["cost_fixed"], pipeline_costfixed], ignore_index=True
     )
 
-    db_encoded["CostVariable"] = db_encoded["CostVariable"].loc[
-        ~db_encoded["CostVariable"]["tech"].isin(pipeline_techs)
+    db_encoded["cost_variable"] = db_encoded["cost_variable"].loc[
+        ~db_encoded["cost_variable"]["tech"].isin(pipeline_techs)
     ].copy()
-    db_encoded["CostVariable"] = pd.concat(
-        [db_encoded["CostVariable"], pipeline_costvariable], ignore_index=True
+    db_encoded["cost_variable"] = pd.concat(
+        [db_encoded["cost_variable"], pipeline_costvariable], ignore_index=True
     )
 
     print(f"Generalized pipeline CostFixed rows: {len(pipeline_costfixed):,}")
@@ -4910,11 +5246,11 @@ def rebuild_truck_costinvest(
         ignore_index=True,
     )
 
-    db_encoded["CostInvest"] = db_encoded["CostInvest"].loc[
-        ~db_encoded["CostInvest"]["tech"].isin(specs.truck_techs)
+    db_encoded["cost_invest"] = db_encoded["cost_invest"].loc[
+        ~db_encoded["cost_invest"]["tech"].isin(specs.truck_techs)
     ].copy()
-    db_encoded["CostInvest"] = pd.concat(
-        [db_encoded["CostInvest"], truck_costinvest],
+    db_encoded["cost_invest"] = pd.concat(
+        [db_encoded["cost_invest"], truck_costinvest],
         ignore_index=True,
     )
 
@@ -4932,8 +5268,8 @@ def remove_pipeline_ordinary_costinvest(
     """Remove ordinary pipeline investment-cost rows from the encoded schema.
 
     In the current generalized pipeline build, the modeled capital-cost component
-    is represented through the piecewise ``ETLSegment`` formulation. Conventional
-    ``CostInvest`` rows inherited for those technologies are therefore removed to
+    is represented through the piecewise ``cost_invest_eos`` formulation.
+    Conventional ``cost_invest`` rows inherited for those technologies are removed to
     prevent duplicate accounting of that same component. This is a build-specific
     choice, not a general restriction against using both tables for distinct costs.
 
@@ -4943,7 +5279,7 @@ def remove_pipeline_ordinary_costinvest(
     ----------
     db_encoded : dict[str, pd.DataFrame]
         Mutable mapping of CANOE/TEMOA table names to encoded DataFrames. Pipeline
-        rows are removed from the ``CostInvest`` table in place.
+        rows are removed from the ``cost_invest`` table in place.
     pipeline_techs : set[str]
         Canonical pipeline technology identifiers whose ordinary investment-cost
         rows must be removed.
@@ -4954,10 +5290,10 @@ def remove_pipeline_ordinary_costinvest(
     """
 
     removed_rows = int(
-        db_encoded["CostInvest"]["tech"].isin(pipeline_techs).sum()
+        db_encoded["cost_invest"]["tech"].isin(pipeline_techs).sum()
     )
-    db_encoded["CostInvest"] = db_encoded["CostInvest"].loc[
-        ~db_encoded["CostInvest"]["tech"].isin(pipeline_techs)
+    db_encoded["cost_invest"] = db_encoded["cost_invest"].loc[
+        ~db_encoded["cost_invest"]["tech"].isin(pipeline_techs)
     ].copy()
     print(f"Removed ordinary pipeline CostInvest rows: {removed_rows:,}")
 
@@ -4969,6 +5305,8 @@ def rebuild_static_supporting_tables(
     model_end_year: int,
     global_discount_rate: float,
     default_loan_rate: float,
+    *,
+    emissions_policy: str = "none",
 ) -> None:
     """Rebuild small supporting tables independent of graph topology.
 
@@ -4993,18 +5331,53 @@ def rebuild_static_supporting_tables(
     -------
     None
     """
-    db_encoded["Commodity"] = commodities_raw.copy()
-    db_encoded["TechnologyType"] = pd.DataFrame(
+    required_columns = {"name", "flag", "units"}
+    if not required_columns.issubset(commodities_raw.columns):
+        raise ValueError("Commodity registry requires name, flag and units columns.")
+    if commodities_raw["units"].isna().any() or commodities_raw["units"].astype(str).str.strip().eq("").any():
+        raise ValueError("Commodity registry requires nonempty physical units for every commodity.")
+    if (
+        commodities_raw["name"].isna().any()
+        or commodities_raw["name"].astype(str).str.strip().eq("").any()
+        or commodities_raw["name"].duplicated().any()
+    ):
+        raise ValueError("Commodity registry names must be nonempty and unique.")
+    if not commodities_raw["flag"].isin({"a", "wa", "p", "wp", "w", "s", "d", "e"}).all():
+        raise ValueError("Commodity registry contains an unsupported Temoa flag.")
+    selected = commodities_raw
+    if "policy" in selected.columns:
+        if not selected["policy"].isin({"all", "emissions_price"}).all():
+            raise ValueError("Commodity registry policy must be all or emissions_price.")
+        selected = selected.loc[selected["policy"].isin({"all", emissions_policy})]
+        selected = selected.drop(columns="policy")
+    db_encoded["commodity"] = selected.copy()
+    db_encoded["technology_type"] = pd.DataFrame(
         {
             "label": ["p", "t"],
             "description": ["production", "transport"],
         }
     )
-    db_encoded["TimePeriod"] = pd.DataFrame(
+    db_encoded["time_period"] = pd.DataFrame(
         {
             "sequence": [1, 2],
             "period": [model_start_year, model_end_year],
             "flag": ["f", "f"],
+        }
+    )
+    db_encoded["time_season"] = pd.DataFrame(
+        {
+            "sequence": [1],
+            "season": ["S"],
+            "segment_fraction": [1.0],
+            "notes": ["Single representative annual season"],
+        }
+    )
+    db_encoded["time_of_day"] = pd.DataFrame(
+        {
+            "sequence": [1],
+            "tod": ["D"],
+            "hours": [24.0],
+            "notes": ["Single representative daily time slice"],
         }
     )
     model_finance = pd.DataFrame(
@@ -5017,10 +5390,10 @@ def rebuild_static_supporting_tables(
             ],
         }
     )
-    db_encoded["MetaDataReal"] = pd.concat(
+    db_encoded["metadata_real"] = pd.concat(
         [
-            db_encoded["MetaDataReal"].loc[
-                ~db_encoded["MetaDataReal"]["element"].isin(
+            db_encoded["metadata_real"].loc[
+                ~db_encoded["metadata_real"]["element"].isin(
                     model_finance["element"]
                 )
             ],
@@ -5028,32 +5401,12 @@ def rebuild_static_supporting_tables(
         ],
         ignore_index=True,
     )
-    db_encoded["SectorLabel"] = pd.DataFrame(
+    db_encoded["sector_label"] = pd.DataFrame(
         {
             "sector": ["industrial"],
             "notes": ["industrial sector"],
         }
     )
-    db_encoded["DataSet"] = pd.DataFrame(
-        {
-            "data_id": [DATA_ID],
-            "label": ["Geospatial Renewable Gas Data"],
-            "version": ["GEO001"],
-            "description": ["Geospatial data for renewable gas model"],
-            "status": ["active"],
-            "author": ["Geospatial-CANOE workflow"],
-            "date": [date.today().isoformat()],
-            "parent_id": [None],
-            "changelog": [
-                "Rebuilt on selected geospatial topology without legacy "
-                "grouped-site topology. H2-derived pipeline cost and capacity "
-                "relationships are temporarily generalized to all pipeline "
-                "technologies."
-            ],
-            "notes": [GENERALIZED_PIPELINE_COST_NOTE],
-        }
-    )
-
     print("Static supporting tables rebuilt.")
 
 
@@ -5076,9 +5429,9 @@ def validate_encoded_region_coverage(
     set or the valid road-edge set.
 
     The function also validates transport-specific coverage assumptions:
-    pipeline technologies must have matching region coverage in ``ETLSegment``
-    and ``Efficiency``, while truck technologies must not receive
-    ``ETLSegment`` rows.
+    pipeline technologies must have one canonical ``cost_invest_eos`` orientation
+    for every bidirectional corridor covered by ``efficiency``, while truck
+    technologies must not receive EOS investment rows.
 
     Parameters
     ----------
@@ -5099,10 +5452,10 @@ def validate_encoded_region_coverage(
     ------
     AssertionError
         If any checked table contains invalid node or edge regions, if pipeline
-        ETLSegment coverage differs from pipeline Efficiency coverage, or if
-        truck technologies have ETLSegment rows.
+        EOS investment coverage differs from pipeline efficiency coverage, or
+        if truck technologies have EOS investment rows.
     """
-    for table_name in ["Efficiency", "CostVariable", "CostFixed", "CostInvest", "ETLSegment"]:
+    for table_name in ["efficiency", "cost_variable", "cost_fixed", "cost_invest", "cost_invest_eos"]:
         table = db_encoded[table_name].copy()
         if "region" not in table.columns:
             continue
@@ -5129,29 +5482,43 @@ def validate_encoded_region_coverage(
             f"{table_name} has invalid edge regions: {invalid_edge_regions[:10]}"
         )
 
-    pipeline_etl_regions = set(
-        db_encoded["ETLSegment"].loc[
-            db_encoded["ETLSegment"]["tech_or_group"].isin(specs.pipe_techs),
+    pipeline_eos_regions = set(
+        db_encoded["cost_invest_eos"].loc[
+            db_encoded["cost_invest_eos"]["tech_or_group"].isin(specs.pipe_techs),
             "region",
         ].astype(str)
     )
     pipeline_eff_regions = set(
-        db_encoded["Efficiency"].loc[
-            db_encoded["Efficiency"]["tech"].isin(specs.pipe_techs),
+        db_encoded["efficiency"].loc[
+            db_encoded["efficiency"]["tech"].isin(specs.pipe_techs),
             "region",
         ].astype(str)
     )
-    assert pipeline_etl_regions == pipeline_eff_regions, (
-        "Pipeline ETLSegment region coverage does not match pipeline Efficiency region coverage."
+    expected_pipeline_eos_regions = (
+        set(
+            canonicalize_capacity_cost_links(
+                canonical.pipeline_links,
+                "pipeline_capex_distance_km",
+            )["region"]
+        )
+        if specs.pipe_techs
+        else set()
     )
+    assert pipeline_eos_regions == expected_pipeline_eos_regions, (
+        "Pipeline cost_invest_eos region coverage does not match the canonical "
+        "capacity-corridor coverage."
+    )
+    assert pipeline_eos_regions <= pipeline_eff_regions
 
-    truck_etl_regions = set(
-        db_encoded["ETLSegment"].loc[
-            db_encoded["ETLSegment"]["tech_or_group"].isin(specs.truck_techs),
+    truck_eos_regions = set(
+        db_encoded["cost_invest_eos"].loc[
+            db_encoded["cost_invest_eos"]["tech_or_group"].isin(specs.truck_techs),
             "region",
         ].astype(str)
     )
-    assert not truck_etl_regions, "Truck technologies should have no ETLSegment rows."
+    assert not truck_eos_regions, (
+        "Truck technologies should have no EOS investment rows."
+    )
 
     print("Transport region coverage validated.")
 
@@ -5160,20 +5527,27 @@ def validate_generalized_pipeline_cost_layer(
     db_encoded: dict[str, pd.DataFrame],
     canonical: CanonicalLinks,
     specs: TechSpecs,
-    h2_etlsegment_template: pd.DataFrame,
+    h2_eos_template: pd.DataFrame,
     h2_opex_coefficients: pd.DataFrame,
+    pipeline_eos_stack_counts: dict[str, int],
+    no_row_eos_template: pd.DataFrame | None = None,
+    row_cost_model: str = "none",
+    row_penalty_policy: str = "retain",
+    row_capex_multiplier: float = 0.7,
+    row_technologies: tuple[str, ...] = ("CO2_PIPE", "GSL_PIPE", "H2_PIPE", "METOH_PIPE"),
 ) -> None:
     """Validate generalized pipeline topology, CAPEX, and OPEX encoding.
 
     For every configured pipeline technology, this function verifies that the
-    encoded ``Efficiency``, ``ETLSegment``, ``CostFixed``, and ``CostVariable``
-    rows cover the complete canonical pipeline-edge set with the expected number of
+    encoded ``efficiency``, ``cost_fixed``, and ``cost_variable`` rows cover both
+    directions of the pipeline-edge set, while ``cost_invest_eos`` covers one
+    canonical orientation per capacity-tied corridor with the expected number of
     records. It also confirms that no inherited ordinary ``CostInvest`` rows remain
     because this build represents its generalized pipeline CAPEX component through
-    ``ETLSegment``.
+    ``cost_invest_eos``.
 
     Distance-normalized fixed and variable costs are compared against the processed
-    H2-derived OPEX coefficients. Link-specific ETLSegment cost bounds are likewise
+    H2-derived OPEX coefficients. Link-specific EOS cost bounds are likewise
     recalculated from the topology-free per-kilometre template and canonical edge
     distances and compared with the encoded values.
 
@@ -5187,10 +5561,13 @@ def validate_generalized_pipeline_cost_layer(
     specs : TechSpecs
         Canonical transport technology specifications containing the pipeline
         technology set.
-    h2_etlsegment_template : pd.DataFrame
-        Validated topology-free H2-derived pipeline ETLSegment template.
+    h2_eos_template : pd.DataFrame
+        Validated topology-free H2-derived pipeline EOS investment template.
     h2_opex_coefficients : pd.DataFrame
         Validated H2-derived fixed- and variable-OPEX coefficient table.
+    pipeline_eos_stack_counts : dict[str, int]
+        Validated number of complete EOS curves assigned to each pipeline
+        technology.
 
     Returns
     -------
@@ -5201,16 +5578,20 @@ def validate_generalized_pipeline_cost_layer(
     AssertionError
         If any pipeline technology has incomplete or unexpected topology coverage,
         incorrect row counts, ordinary investment-cost rows, incorrectly
-        distance-scaled OPEX values, or ETLSegment cost bounds inconsistent with
+        distance-scaled OPEX values, or EOS investment-cost bounds inconsistent with
         the source template.
     """
 
     expected_regions = canonical.valid_pipeline_edge_regions
+    canonical_capex_links = canonicalize_capacity_cost_links(
+        canonical.pipeline_links,
+        "pipeline_capex_distance_km",
+    )
+    expected_eos_regions = set(canonical_capex_links["region"])
     expected_edges = len(canonical.pipeline_links)
-    expected_segments = len(h2_etlsegment_template)
+    expected_corridors = len(canonical_capex_links)
     capex_distance_lookup = (
-        canonical.pipeline_links[["canoe_region", "pipeline_capex_distance_km"]]
-        .rename(columns={"canoe_region": "region"})
+        canonical_capex_links[["region", "pipeline_capex_distance_km"]]
         .set_index("region")["pipeline_capex_distance_km"]
     )
     fixed_opex_distance_lookup = (
@@ -5239,34 +5620,41 @@ def validate_generalized_pipeline_cost_layer(
             "coefficient_per_km",
         ].iloc[0]
     )
-    template_lookup = h2_etlsegment_template.set_index("segment")[[
-        "cost_lower_per_km", "cost_upper_per_km"
-    ]]
-
     for tech in sorted(specs.pipe_techs):
-        efficiency = db_encoded["Efficiency"].loc[
-            db_encoded["Efficiency"]["tech"] == tech
+        stacked_template = stack_pipeline_eos_template(
+            h2_eos_template,
+            pipeline_eos_stack_counts[tech],
+        )
+        expected_segments = len(stacked_template)
+        template_lookup = stacked_template.set_index("segment")[[
+            "capacity_lower",
+            "capacity_upper",
+            "cost_lower_per_km",
+            "cost_upper_per_km",
+        ]]
+        efficiency = db_encoded["efficiency"].loc[
+            db_encoded["efficiency"]["tech"] == tech
         ].copy()
-        etl = db_encoded["ETLSegment"].loc[
-            db_encoded["ETLSegment"]["tech_or_group"] == tech
+        eos_rows = db_encoded["cost_invest_eos"].loc[
+            db_encoded["cost_invest_eos"]["tech_or_group"] == tech
         ].copy()
-        fixed = db_encoded["CostFixed"].loc[
-            db_encoded["CostFixed"]["tech"] == tech
+        fixed = db_encoded["cost_fixed"].loc[
+            db_encoded["cost_fixed"]["tech"] == tech
         ].copy()
-        variable = db_encoded["CostVariable"].loc[
-            db_encoded["CostVariable"]["tech"] == tech
+        variable = db_encoded["cost_variable"].loc[
+            db_encoded["cost_variable"]["tech"] == tech
         ].copy()
-        invest = db_encoded["CostInvest"].loc[
-            db_encoded["CostInvest"]["tech"] == tech
+        invest = db_encoded["cost_invest"].loc[
+            db_encoded["cost_invest"]["tech"] == tech
         ].copy()
 
         assert set(efficiency["region"]) == expected_regions
-        assert set(etl["region"]) == expected_regions
+        assert set(eos_rows["region"]) == expected_eos_regions
         assert set(fixed["region"]) == expected_regions
         assert set(variable["region"]) == expected_regions
         assert invest.empty
         assert len(efficiency) == expected_edges
-        assert len(etl) == expected_edges * expected_segments
+        assert len(eos_rows) == expected_corridors * expected_segments
         assert len(fixed) == expected_edges
         assert len(variable) == expected_edges
 
@@ -5283,19 +5671,49 @@ def validate_generalized_pipeline_cost_layer(
             variable_coefficient,
         )
 
-        etl_distances = etl["region"].map(capex_distance_lookup)
+        eos_distances = eos_rows["region"].map(capex_distance_lookup)
+        expected_capacity_lower = eos_rows["segment"].map(
+            template_lookup["capacity_lower"]
+        ).to_numpy(dtype=float)
+        expected_capacity_upper = eos_rows["segment"].map(
+            template_lookup["capacity_upper"]
+        ).to_numpy(dtype=float)
         expected_lower = (
-            etl["segment"].map(template_lookup["cost_lower_per_km"])
+            eos_rows["segment"].map(template_lookup["cost_lower_per_km"])
             .to_numpy(dtype=float)
-            * etl_distances.to_numpy(dtype=float)
+            * eos_distances.to_numpy(dtype=float)
         )
         expected_upper = (
-            etl["segment"].map(template_lookup["cost_upper_per_km"])
+            eos_rows["segment"].map(template_lookup["cost_upper_per_km"])
             .to_numpy(dtype=float)
-            * etl_distances.to_numpy(dtype=float)
+            * eos_distances.to_numpy(dtype=float)
         )
-        assert np.allclose(etl["cost_lower"].to_numpy(dtype=float), expected_lower)
-        assert np.allclose(etl["cost_upper"].to_numpy(dtype=float), expected_upper)
+        if row_cost_model != "none" and tech in row_technologies:
+            from geocanoe.schema.row_costs import row_link_lookup, validate_curve_pair
+            lookup = row_link_lookup(canonical.pipeline_links)
+            selected = eos_rows.region.map(lookup.has_ng_row_connection).to_numpy(dtype=bool)
+            distances = eos_distances.to_numpy(dtype=float).copy()
+            if row_penalty_policy == "override":
+                distances[selected] = eos_rows.region.map(lookup.distance_km).to_numpy(dtype=float)[selected]
+            chosen = template_lookup
+            factor = 1.0
+            if row_cost_model == "no_row_curve":
+                validate_curve_pair(h2_eos_template, no_row_eos_template)
+                chosen = stack_pipeline_eos_template(no_row_eos_template, pipeline_eos_stack_counts[tech]).set_index("segment")
+            elif row_cost_model == "multiplier":
+                factor = row_capex_multiplier
+            expected_lower[selected] = eos_rows.segment.map(chosen.cost_lower_per_km).to_numpy(dtype=float)[selected] * distances[selected] * factor
+            expected_upper[selected] = eos_rows.segment.map(chosen.cost_upper_per_km).to_numpy(dtype=float)[selected] * distances[selected] * factor
+        assert np.allclose(
+            eos_rows["capacity_lower"].to_numpy(dtype=float),
+            expected_capacity_lower,
+        )
+        assert np.allclose(
+            eos_rows["capacity_upper"].to_numpy(dtype=float),
+            expected_capacity_upper,
+        )
+        assert np.allclose(eos_rows["cost_lower"].to_numpy(dtype=float), expected_lower)
+        assert np.allclose(eos_rows["cost_upper"].to_numpy(dtype=float), expected_upper)
 
     print(
         "Generalized H2-derived pipeline cost-and-capacity mapping validated "
@@ -5323,10 +5741,55 @@ def clear_output_tables(db_encoded: dict[str, pd.DataFrame]) -> None:
     -------
     None
     """
-    output_tables = [name for name in db_encoded if name.startswith("Output")]
+    output_tables = [name for name in db_encoded if name.startswith("output_")]
     for table_name in output_tables:
         db_encoded[table_name] = db_encoded[table_name].iloc[0:0].copy()
     print(f"Cleared solver output tables: {len(output_tables):,}")
+
+
+LEGACY_PROVENANCE_COLUMNS = {
+    "data_source",
+    "dq_cred",
+    "dq_geog",
+    "dq_struc",
+    "dq_tech",
+    "dq_time",
+    "data_id",
+}
+
+
+def conform_tables_to_temoa_v4(
+    db_encoded: dict[str, pd.DataFrame],
+) -> dict[str, pd.DataFrame]:
+    """Align encoded DataFrames exactly with the installed v4/EOS schemas."""
+
+    schema_tables = load_empty_temoa_v4_tables()
+    unknown_tables = sorted(set(db_encoded) - set(schema_tables))
+    if unknown_tables:
+        raise ValueError(
+            "Encoded database contains tables outside the installed TEMOA v4 "
+            f"and EOS schemas: {unknown_tables}"
+        )
+
+    conformed: dict[str, pd.DataFrame] = {}
+    for table_name, schema_table in schema_tables.items():
+        source = db_encoded.get(table_name, schema_table).copy()
+        target_columns = list(schema_table.columns)
+        unexpected = set(source.columns) - set(target_columns)
+        unsupported = unexpected - LEGACY_PROVENANCE_COLUMNS
+        if unsupported:
+            raise ValueError(
+                f"Table {table_name!r} has columns outside the installed "
+                f"TEMOA v4 schema: {sorted(unsupported)}"
+            )
+        if unexpected:
+            source = source.drop(columns=sorted(unexpected))
+        for column in target_columns:
+            if column not in source.columns:
+                source[column] = None
+        conformed[table_name] = source.loc[:, target_columns]
+
+    return conformed
 
 
 def export_sqlite(
@@ -5354,8 +5817,16 @@ def export_sqlite(
     if output_sqlite_path.exists():
         output_sqlite_path.unlink()
 
-    database.convert_sql_to_sqlite(RAW_SCHEMA_PATH, output_sqlite_path)
-    database.update_sqlite(output_sqlite_path, db_encoded)
+    connection = sqlite3.connect(output_sqlite_path)
+    try:
+        initialize_temoa_v4_schema(connection)
+    finally:
+        connection.close()
+
+    database.update_sqlite(
+        output_sqlite_path,
+        conform_tables_to_temoa_v4(db_encoded),
+    )
 
     print(f"Created SQLite: {output_sqlite_path}")
 
@@ -5363,6 +5834,7 @@ def export_sqlite(
 def write_schema_manifest(
     config: ResolvedSchemaConfig,
     build_config: GeospatialBuildConfig,
+    gasoline_audit: pd.DataFrame | None = None,
 ) -> Path:
     """Write the complete resolved artifact identity beside the Gold database."""
 
@@ -5375,9 +5847,52 @@ def write_schema_manifest(
             "build_id": config.build_id,
             "scenario_id": config.scenario_id,
             "fingerprint": config.fingerprint,
+            "implementation_digest": config.implementation_digest,
+            "artifact_barcode": config.artifact_barcode,
         },
         "silver_build_profile": build_values,
         "resolved_gold_configuration": resolved_values,
+    }
+    if config.row_edge_connections_path is not None:
+        source_manifest = config.row_edge_connections_path.parent / "manifest.json"
+        payload["existing_ng_row"] = {
+            "evidence": json.loads(source_manifest.read_text()),
+            "evidence_manifest_sha256": hashlib.sha256(source_manifest.read_bytes()).hexdigest(),
+            "row_cost_model": config.row_cost_model, "row_penalty_policy": config.row_penalty_policy,
+            "row_capex_multiplier": config.row_capex_multiplier if config.row_cost_model == "multiplier" else None,
+            "row_technologies": config.row_technologies,
+            "curve_sha256": hashlib.sha256(config.no_row_eos_template_path.read_bytes()).hexdigest() if config.no_row_eos_template_path else None,
+            "greenfield_curve_sha256": hashlib.sha256(resolve_h2_eos_template_path().read_bytes()).hexdigest(),
+            "cost_model_bundle": json.loads((resolve_h2_eos_template_path().parent / "h2_cost_models_manifest.json").read_text()) if config.row_cost_model == "no_row_curve" else None,
+        }
+    if gasoline_audit is not None:
+        audit_path = config.output_sqlite_path.with_suffix(".gasoline_prices.csv")
+        gasoline_audit.to_csv(audit_path, index=False)
+        annual_demand = float(gasoline_audit.demand.sum())
+        share = config.synthetic_gasoline_minimum_national_share
+        payload["gasoline_supply"] = {
+            "silver": config.conventional_gasoline_evidence,
+            "price_audit": audit_path.name,
+            "price_audit_sha256": hashlib.sha256(audit_path.read_bytes()).hexdigest(),
+            "demand_nodes": len(gasoline_audit),
+            "demand_provinces": sorted(gasoline_audit.province.unique()),
+            "annual_demand_tonnes": annual_demand,
+            "minimum_national_synthetic_share": share,
+            "minimum_synthetic_delivery_tonnes_per_year": share * annual_demand,
+            "maximum_conventional_delivery_tonnes_per_year": (1-share) * annual_demand,
+            "policy_scope": "aggregate modeled demand; no per-city blend minimum",
+            "share_basis": "common gasoline mass",
+        }
+    from geocanoe.execution.provenance import configuration_snapshot
+
+    payload["configuration_sources"] = {
+        role: configuration_snapshot(Path(source))
+        for role, source in {
+            "build": build_config.source_path,
+            "model": config.model_config_path,
+            "schema": config.scenario_config_path,
+            "commodities": COMMODITIES_PATH,
+        }.items()
     }
     manifest_path.write_text(
         json.dumps(payload, indent=2, default=str) + "\n",
@@ -5432,31 +5947,31 @@ def verify_exported_sqlite(
     """
     db_test = database.sqlite_to_dfs(output_sqlite_path)
 
-    assert db_test["TimePeriod"].to_dict("records") == [
+    assert db_test["time_period"].to_dict("records") == [
         {"sequence": 1, "period": config.model_start_year, "flag": "f"},
         {"sequence": 2, "period": config.model_end_year, "flag": "f"},
     ]
-    finance = db_test["MetaDataReal"].set_index("element")["value"]
+    finance = db_test["metadata_real"].set_index("element")["value"]
     assert finance["global_discount_rate"] == config.global_discount_rate
     assert finance["default_loan_rate"] == config.default_loan_rate
 
     for table_name in [
-        "Demand",
-        "LimitCapacity",
-        "LimitActivity",
-        "LimitTechInputSplitAnnual",
-        "CostFixed",
-        "CostVariable",
+        "demand",
+        "limit_capacity",
+        "limit_activity",
+        "limit_tech_input_split_annual",
+        "cost_fixed",
+        "cost_variable",
     ]:
         table = db_test[table_name]
         if not table.empty:
             assert set(table["period"]) == {config.model_start_year}
 
     for table_name in [
-        "Efficiency",
-        "CostFixed",
-        "CostInvest",
-        "CostVariable",
+        "efficiency",
+        "cost_fixed",
+        "cost_invest",
+        "cost_variable",
     ]:
         table = db_test[table_name]
         if not table.empty:
@@ -5464,32 +5979,32 @@ def verify_exported_sqlite(
 
     print("\nExported database table counts:")
     for table_name in [
-        "Region",
-        "Technology",
-        "Demand",
-        "LimitCapacity",
-        "LimitActivity",
-        "Efficiency",
-        "CostVariable",
-        "CostFixed",
-        "CostInvest",
-        "ETLSegment",
+        "region",
+        "technology",
+        "demand",
+        "limit_capacity",
+        "limit_activity",
+        "efficiency",
+        "cost_variable",
+        "cost_fixed",
+        "cost_invest",
+        "cost_invest_eos",
     ]:
         print(f"{table_name}: {len(db_test[table_name]):,}")
 
     expected_truck_rows = len(canonical.road_links) * len(specs.truck_tech_specs)
-    assert specs.truck_techs.issubset(set(db_test["Technology"]["tech"]))
-    assert db_test["Efficiency"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
-    assert db_test["CostVariable"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
-    assert db_test["CostInvest"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
+    assert specs.truck_techs.issubset(set(db_test["technology"]["tech"]))
+    assert db_test["efficiency"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
+    assert db_test["cost_variable"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
+    assert db_test["cost_invest"]["tech"].isin(specs.truck_techs).sum() == expected_truck_rows
 
-    co2_cap_rows = db_test["LimitCapacity"].loc[
-        db_test["LimitCapacity"]["tech_or_group"] == "CO2_CAP"
+    co2_cap_rows = db_test["limit_capacity"].loc[
+        db_test["limit_capacity"]["tech_or_group"] == "CO2_CAP"
     ].copy()
 
     co2_cap_positive = co2_cap_rows.loc[co2_cap_rows["capacity"] > 0].copy()
 
-    assert len(co2_cap_rows) == len(db_test["Region"])
+    assert len(co2_cap_rows) == len(db_test["region"])
     assert co2_cap_rows["capacity"].ge(0).all()
     assert co2_cap_rows["capacity"].sum() > 0
 
@@ -5533,16 +6048,16 @@ def summarize_final_database(db_encoded: dict[str, pd.DataFrame]) -> None:
     """
     print("\nFinal encoded database summary:")
     for table_name in [
-        "Region",
-        "Technology",
-        "Demand",
-        "LimitCapacity",
-        "LimitActivity",
-        "Efficiency",
-        "CostVariable",
-        "CostFixed",
-        "CostInvest",
-        "ETLSegment",
+        "region",
+        "technology",
+        "demand",
+        "limit_capacity",
+        "limit_activity",
+        "efficiency",
+        "cost_variable",
+        "cost_fixed",
+        "cost_invest",
+        "cost_invest_eos",
     ]:
         print(f"{table_name}: {len(db_encoded[table_name]):,}")
 
@@ -5602,7 +6117,7 @@ def run_schema_build(
 
     Site generation potential and CO2 supply are snapped to the selected graph;
     Silver gasoline demand is joined by its preassigned basemap region. Process
-    definitions, technology costs, ETLSegment curves,
+    definitions, technology costs, EOS curves,
     capacity limits, and input-split constraints are then reconstructed. Pipeline
     CAPEX and OPEX are encoded using the temporary generalized H2-derived cost
     layer, while truck and electricity-transmission costs retain their legacy
@@ -5645,6 +6160,8 @@ def run_schema_build(
     if config.scenario_description:
         print(f"Scenario: {config.scenario_description}")
     print(f"Configuration fingerprint: {config.fingerprint}")
+    print(f"Implementation digest: {config.implementation_digest[:12]}")
+    print(f"Artifact barcode: {config.artifact_barcode}")
     print(f"Basemap: {config.basemap_stem}")
     print(f"Road layer: {config.road_layer}")
     print(f"Road connection method: {config.connection_method}")
@@ -5660,19 +6177,20 @@ def run_schema_build(
     )
     print(f"Global discount rate: {config.global_discount_rate:.2%}")
     print(f"Storage requirement: {config.storage_requirement}")
+    if config.storage_requirement == "minimum_point_source_fraction":
+        print(f"Point-source storage fraction: {config.storage_point_source_fraction:.1%} (resolved after snapping)")
+    print(f"Emissions policy: {config.emissions_policy}; price: {config.emissions_price_per_tonne:g}/t")
     print(
         "Minimum cumulative storage: "
         f"{config.storage_minimum_cumulative_activity:,.2f} "
         "t CO2e/model period"
     )
-    print(f"Legacy gasoline supply enabled: {config.legacy_gasoline_enabled}")
-    print(
-        "Legacy gasoline years of demand: "
-        f"{config.legacy_gasoline_years_of_demand:g}"
-    )
     print(f"Road transport enabled: {config.roads_enabled}")
     print(f"Pipeline transport enabled: {config.pipelines_enabled}")
+    print(f"Electricity transmission enabled: {config.transmission_enabled}")
+    print(f"Disabled transport technologies: {list(config.disabled_transport_technologies)}")
     print(f"Pipeline impedance scope: {config.pipeline_impedance_scope}")
+    print(f"Pipeline EOS stack counts: {config.pipeline_eos_stack_counts}")
     print(f"Output SQLite: {config.output_sqlite_path.name}")
 
     inputs = load_inputs(config)
@@ -5683,14 +6201,18 @@ def run_schema_build(
         road_edge_connections=inputs.road_edge_connections,
         config=config,
         pipeline_edge_impedance=inputs.pipeline_edge_impedance,
+        row_edge_connections=inputs.row_edge_connections,
     )
     all_specs = build_tech_specs(inputs.transport_techs_raw)
     specs = select_enabled_transport_tech_specs(
         all_specs,
         roads_enabled=config.roads_enabled,
         pipelines_enabled=config.pipelines_enabled,
+        transmission_enabled=config.transmission_enabled,
+        disabled_technologies=config.disabled_transport_technologies,
     )
     disabled_transport_techs = all_specs.transport_techs - specs.transport_techs
+    disabled_techs = set(disabled_transport_techs)
 
     if specs.pipe_techs:
         print("\nTemporary generalized pipeline cost assumption:")
@@ -5706,11 +6228,11 @@ def run_schema_build(
     }
     remove_disabled_transport_technologies(
         db_encoded,
-        disabled_transport_techs,
+        disabled_techs,
     )
 
     print("\nRebuilding core model sets...")
-    db_encoded["Region"] = canonical.region_table.copy()
+    db_encoded["region"] = canonical.region_table.copy()
     rebuild_static_supporting_tables(
         db_encoded,
         inputs.commodities_raw,
@@ -5718,11 +6240,12 @@ def run_schema_build(
         config.model_end_year,
         config.global_discount_rate,
         config.default_loan_rate,
+        emissions_policy=config.emissions_policy,
     )
     rebuild_technology_table(
         db_encoded,
         inputs.technologies_raw.loc[
-            ~inputs.technologies_raw["tech"].isin(disabled_transport_techs)
+            ~inputs.technologies_raw["tech"].isin(disabled_techs)
         ].copy(),
         specs,
     )
@@ -5734,6 +6257,8 @@ def run_schema_build(
         build_config=build_config,
     )
 
+    config = resolve_storage_target(config, snapped.site_attributes)
+
     print("\nRebuilding process definitions...")
     rebuild_demand(
         db_encoded,
@@ -5743,10 +6268,7 @@ def run_schema_build(
     rebuild_node_efficiency(
         db_encoded,
         snapped.site_attributes,
-        gen_efficiencies_with_legacy_gasoline(
-            inputs.gen_efficiencies_raw,
-            config.legacy_gasoline_enabled,
-        ),
+        inputs.gen_efficiencies_raw,
         config.model_start_year,
     )
     rebuild_storage_efficiency(
@@ -5764,17 +6286,24 @@ def run_schema_build(
         model_period=config.model_start_year,
     )
     print("\nRebuilding process costs...")
-    rebuild_node_costs(
+    gasoline_audit = rebuild_node_costs(
         db_encoded,
         snapped.site_attributes,
         config.model_start_year,
+        inputs.conventional_gasoline_prices,
+        config.model_end_year,
     )
-    rebuild_etl_segments(
+    rebuild_cost_invest_eos(
         db_encoded=db_encoded,
         site_attributes=snapped.site_attributes,
         canonical=canonical,
         specs=specs,
-        h2_etlsegment_template=inputs.h2_etlsegment_template,
+        h2_eos_template=inputs.h2_eos_template,
+        pipeline_eos_stack_counts=config.pipeline_eos_stack_counts,
+        no_row_eos_template=inputs.no_row_eos_template,
+        row_cost_model=config.row_cost_model, row_penalty_policy=config.row_penalty_policy,
+        row_capex_multiplier=config.row_capex_multiplier, row_technologies=config.row_technologies,
+
     )
     rebuild_legacy_transport_costvariable(
         db_encoded=db_encoded,
@@ -5819,11 +6348,10 @@ def run_schema_build(
         config.model_start_year,
         config.model_end_year - config.model_start_year,
     )
-    rebuild_legacy_gasoline_activity_limit(
+    rebuild_storage_capacity_limits(
         db_encoded,
-        snapped.site_attributes,
-        config.legacy_gasoline_enabled,
-        config.legacy_gasoline_years_of_demand,
+        inputs.storage_capacity_budgets,
+        config.storage_capacity_mapping,
         config.model_start_year,
         config.model_end_year - config.model_start_year,
     )
@@ -5833,7 +6361,30 @@ def run_schema_build(
         config.model_start_year,
     )
 
+    from geocanoe.schema.fuel_policy import rebuild_national_synthetic_share
+    rebuild_national_synthetic_share(
+        db_encoded, config.model_start_year,
+        config.synthetic_gasoline_minimum_national_share,
+    )
+
+    rebuild_carbon_accounting(
+        db_encoded,
+        snapped.site_attributes,
+        config.model_start_year,
+        config.model_end_year - config.model_start_year,
+        policy=config.emissions_policy,
+        price_per_tonne=config.emissions_price_per_tonne,
+        fallback_gasoline_emission_factor=config.fallback_gasoline_emission_factor,
+    )
+
+    from geocanoe.schema.renewables import apply_configured_renewables
+    apply_configured_renewables(db_encoded, build_config, config, canonical.valid_node_regions)
+
     print("\nValidating encoded database...")
+    validate_encoded_gasoline(
+        db_encoded, gasoline_audit, config.model_start_year,
+        config.synthetic_gasoline_minimum_national_share,
+    )
     validate_encoded_region_coverage(
         db_encoded,
         canonical,
@@ -5843,8 +6394,13 @@ def run_schema_build(
         db_encoded=db_encoded,
         canonical=canonical,
         specs=specs,
-        h2_etlsegment_template=inputs.h2_etlsegment_template,
+        h2_eos_template=inputs.h2_eos_template,
         h2_opex_coefficients=inputs.h2_opex_coefficients,
+        pipeline_eos_stack_counts=config.pipeline_eos_stack_counts,
+        no_row_eos_template=inputs.no_row_eos_template,
+        row_cost_model=config.row_cost_model, row_penalty_policy=config.row_penalty_policy,
+        row_capex_multiplier=config.row_capex_multiplier, row_technologies=config.row_technologies,
+
     )
 
     clear_output_tables(db_encoded)
@@ -5862,7 +6418,7 @@ def run_schema_build(
         snapped,
         config,
     )
-    write_schema_manifest(config, build_config)
+    write_schema_manifest(config, build_config, gasoline_audit)
 
     print("\nStage 6 complete.")
     print(f"Output database: {config.output_sqlite_path}")

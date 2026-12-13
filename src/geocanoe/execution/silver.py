@@ -6,8 +6,8 @@ used by the command-line entry point in ``scripts/build_silver.py``.
 
 The silver workflow coordinates the transformations that convert raw and
 controlled project inputs into standardized intermediate products under
-``data_files/processed/``. The workflow currently includes province assignment
-for legacy inputs, gasoline proxy selection, demand allocation and basemap
+``data_files/processed/``. The workflow currently includes renewable resource
+processing, gasoline proxy selection, demand allocation and basemap
 mapping, emissions preprocessing, hydrogen-pipeline cost processing, basemap
 construction, onshore CO2 storage integration, regional adjacency, processed
 road networks, and road-to-region connectivity.
@@ -18,11 +18,12 @@ interface and orchestration: build-profile loading, stage registration,
 execution-target construction, dependency validation, external-input
 validation, stage execution, workflow state, timing, and final verification.
 
-During the staged ``scripts/`` to ``src/geocanoe/`` refactor, some stage
-implementations remain under ``scripts/``. Those modules are temporarily
-resolved from the repository scripts directory so the existing workflow can
-remain operational while implementations are migrated incrementally into the
-package.
+Stage implementations are selected through ``STAGE_MODULE_NAMES`` and remain
+package-native domain modules. For example, H2 cost stage C1 verifies and exports
+explicitly prepared engineering tables, while C2 fits their capacity-cost curves.
+Existing-gas stages build source catalogs and shared-boundary ROW evidence; the
+Gold scenario later decides how that evidence affects CAPEX. Orchestration does
+not itself supply the domain equations or choose the Gold cost policy.
 
 Inputs
 ------
@@ -51,6 +52,7 @@ import argparse
 import importlib
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -247,7 +249,10 @@ class SilverWorkflowState:
 # =============================================================================
 
 STAGE_MODULE_NAMES = {
-    "legacy_inputs": "geocanoe.preprocessing.legacy_inputs",
+    "existing_ng_pipelines": "geocanoe.geospatial.existing_ng_row",
+    "existing_ng_row": "geocanoe.geospatial.existing_ng_row",
+    "atb_subset": "geocanoe.preprocessing.atb",
+    "fuel_supply": "geocanoe.preprocessing.fuel_supply",
     "gasoline_proxies": "geocanoe.preprocessing.gasoline_demand",
     "gasoline_demand": "geocanoe.preprocessing.gasoline_demand",
     "gasoline_basemap": "geocanoe.preprocessing.gasoline_demand",
@@ -264,37 +269,45 @@ STAGE_MODULE_NAMES = {
     "adjacency": "geocanoe.geospatial.adjacency",
     "roads": "geocanoe.geospatial.roads",
     "road_connectivity": "geocanoe.geospatial.road_connectivity",
+    "renewables_atlite": "geocanoe.preprocessing.renewables",
 }
 
 SILVER_STAGE_ORDER = (
-    "legacy_inputs",
+    "atb_subset",
+    "fuel_supply",
     "gasoline_proxies",
     "gasoline_demand",
     "emissions",
     "h2_pipeline_costs",
     "h2_pipeline_cost_models",
+    "roads",
     "basemaps",
     "gasoline_basemap",
+    "existing_ng_pipelines",
     "aboriginal_lands",
     "population_impedance",
     "hydrography",
     "nhn_impedance",
     "co2_storage",
     "adjacency",
+    "existing_ng_row",
     "pipeline_edge_impedance",
-    "roads",
     "road_connectivity",
+    "renewables_atlite",
 )
 
 SILVER_STAGE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
-    "legacy_inputs": (),
+    "existing_ng_pipelines": ("basemaps",),
+    "existing_ng_row": ("existing_ng_pipelines", "adjacency"),
+    "atb_subset": (),
+    "fuel_supply": (),
     "gasoline_proxies": (),
     "gasoline_demand": ("gasoline_proxies",),
     "gasoline_basemap": ("gasoline_demand", "basemaps"),
     "emissions": (),
     "h2_pipeline_costs": (),
     "h2_pipeline_cost_models": ("h2_pipeline_costs",),
-    "basemaps": (),
+    "basemaps": ("roads",),
     "aboriginal_lands": ("basemaps",),
     "population_impedance": ("basemaps",),
     "hydrography": ("basemaps",),
@@ -309,18 +322,19 @@ SILVER_STAGE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     ),
     "roads": (),
     "road_connectivity": ("basemaps", "adjacency", "roads"),
+    "renewables_atlite": ("basemaps", "atb_subset"),
 }
 
 EXTERNAL_INPUT_DEPENDENCIES: dict[str, tuple[str, ...]] = {
-    "legacy_inputs": (
-        "raw provincial boundary shapefile",
-        "data_files/sites_full.csv",
-    ),
+    "existing_ng_pipelines": ("verified manual GEM Bronze package",),
+    "existing_ng_row": (),
+    "atb_subset": ("verified ATB Bronze source and selection config",),
+    "fuel_supply": ("verified EIA Bronze and controlled economic/physical inputs",),
     "emissions": (
         "raw emissions CSV",
         "raw emissions GeoJSON",
     ),
-    "h2_pipeline_costs": ("H2 pipeline master cost workbook",),
+    "h2_pipeline_costs": ("H2 Python engineering model TOML assumptions",),
     "h2_pipeline_cost_models": (),
     "basemaps": ("raw provincial boundary shapefile",),
     "aboriginal_lands": (
@@ -356,6 +370,11 @@ EXTERNAL_INPUT_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "pipeline_edge_impedance": (),
     "roads": ("raw provincial and territorial NRN GeoPackages",),
     "road_connectivity": (),
+    "renewables_atlite": (
+        "verified ERA5 national Bronze",
+        "ATB selected source and subset",
+        "renewable technology crosswalk and physical resources",
+    ),
 }
 
 
@@ -521,12 +540,14 @@ def build_stage_executors(
     """
 
     return {
-        "legacy_inputs": FunctionExecutor(
-            require_stage_callable(
-                stage_modules["legacy_inputs"],
-                "run_legacy_input_mapping",
-                "legacy_inputs",
-            )
+        "existing_ng_pipelines": FunctionExecutor(require_stage_callable(stage_modules["existing_ng_pipelines"], "build_pipeline_catalog", "existing_ng_pipelines")),
+        "existing_ng_row": FunctionExecutor(require_stage_callable(stage_modules["existing_ng_row"], "build_row_graphs", "existing_ng_row")),
+        "atb_subset": FunctionExecutor(
+            require_stage_callable(stage_modules["atb_subset"], "run_atb_subset_build", "atb_subset")
+        ),
+        "fuel_supply": FunctionExecutor(
+            require_stage_callable(stage_modules["fuel_supply"], "run_fuel_supply_build", "fuel_supply"),
+            pass_config=False,
         ),
         "emissions": FunctionExecutor(
             require_stage_callable(
@@ -539,10 +560,10 @@ def build_stage_executors(
         "h2_pipeline_costs": FunctionExecutor(
             require_stage_callable(
                 stage_modules["h2_pipeline_costs"],
-                "run_h2_pipeline_cost_build",
+                "run_h2_pipeline_engineering_build",
                 "h2_pipeline_costs",
             ),
-            pass_config=False,
+            pass_config=True,
         ),
         "h2_pipeline_cost_models": FunctionExecutor(
             require_stage_callable(
@@ -551,6 +572,13 @@ def build_stage_executors(
                 "h2_pipeline_cost_models",
             ),
             pass_config=False,
+        ),
+        "renewables_atlite": FunctionExecutor(
+            require_stage_callable(
+                stage_modules["renewables_atlite"],
+                "run_renewables_build",
+                "renewables_atlite",
+            )
         ),
         "basemaps": FunctionExecutor(
             require_stage_callable(
@@ -714,13 +742,11 @@ def validate_workflow_definition(
     )
     if unknown_dependencies:
         errors.append(
-            "The dependency graph references unknown stages: "
-            f"{unknown_dependencies}"
+            f"The dependency graph references unknown stages: {unknown_dependencies}"
         )
 
     positions = {
-        stage_name: index
-        for index, stage_name in enumerate(definition.stage_order)
+        stage_name: index for index, stage_name in enumerate(definition.stage_order)
     }
     invalid_order = [
         (stage_name, dependency)
@@ -742,7 +768,9 @@ def validate_workflow_definition(
         )
 
     if errors:
-        raise ValueError("Invalid silver workflow definition:\n  - " + "\n  - ".join(errors))
+        raise ValueError(
+            "Invalid silver workflow definition:\n  - " + "\n  - ".join(errors)
+        )
 
     for stage_name, executor in definition.executors.items():
         if isinstance(executor, FunctionExecutor):
@@ -791,13 +819,9 @@ def print_workflow_summary(definition: SilverWorkflowDefinition) -> None:
         print(f"\n{index:>2}. {stage_name}")
         print(f"    Execution method:    {executor.method}")
         print(f"    Execution target:    {execution_target}")
+        print("    Silver dependencies: " + (", ".join(stage_dependencies) or "none"))
         print(
-            "    Silver dependencies: "
-            + (", ".join(stage_dependencies) or "none")
-        )
-        print(
-            "    External inputs:     "
-            + (", ".join(external_dependencies) or "none")
+            "    External inputs:     " + (", ".join(external_dependencies) or "none")
         )
 
     function_count = sum(
@@ -899,9 +923,9 @@ def validate_external_inputs(
 ) -> list[ExternalInputCheck]:
     """Validate raw and controlled inputs consumed by silver stages.
 
-    The validation checks for exactly one raw province-boundary shapefile, the
-    legacy site table, both emissions source files, the controlled H2
-    pipeline workbook, and exactly one English NRN GeoPackage for every province
+    The validation checks for exactly one raw province-boundary shapefile,
+    both emissions source files, the controlled H2 engineering TOML,
+    and exactly one English NRN GeoPackage for every province
     or territory selected by the build profile.
 
     Parameters
@@ -943,7 +967,7 @@ def validate_external_inputs(
             f"{[path.name for path in raw_boundary_paths]}"
         )
 
-    for dependent_stage in ("legacy_inputs", "basemaps"):
+    for dependent_stage in ("basemaps",):
         add_external_input_check(
             checks,
             stage_name=dependent_stage,
@@ -953,12 +977,6 @@ def validate_external_inputs(
             details=boundary_details,
         )
 
-    check_required_file(
-        checks,
-        stage_name="legacy_inputs",
-        input_name="legacy site table",
-        path=DATA_FILES / "sites_full.csv",
-    )
     gasoline_module = stage_modules["gasoline_proxies"]
     for input_name, attribute in (
         ("Bronze population-centre boundary", "POPULATION_CENTRES_PATH"),
@@ -1003,20 +1021,21 @@ def validate_external_inputs(
         path=raw_emissions_geojson,
     )
 
-    cost_module = stage_modules["h2_pipeline_costs"]
-    workbook_path_resolver = getattr(cost_module, "default_workbook_path", None)
-    if not callable(workbook_path_resolver):
-        raise AttributeError(
-            "build_h2_pipeline_costs must expose default_workbook_path()."
-        )
-    workbook_path_resolver = cast(Callable[[Path], str | Path], workbook_path_resolver)
-
     check_required_file(
         checks,
         stage_name="h2_pipeline_costs",
-        input_name="H2 pipeline master cost workbook",
-        path=Path(workbook_path_resolver(PROJECT_ROOT)),
+        input_name="H2 Python engineering model TOML assumptions",
+        path=PROJECT_ROOT / config.h2_pipeline_costs_config,
     )
+
+    from geocanoe.costs.pipelines.h2.engineering import load_controlled_tables
+    try:
+        load_controlled_tables(PROJECT_ROOT / config.h2_pipeline_costs_config)
+        status, details = "found", None
+    except (OSError, ValueError, KeyError) as error:
+        status, details = "invalid", str(error)
+    checks.append({"stage": "h2_pipeline_costs", "input": "verified fixed H2 model CSVs", "path": PROJECT_ROOT / config.h2_pipeline_costs_config,
+                   "status": status, "details": details})
 
     storage_module = stage_modules["co2_storage"]
     raw_storage_resolver = getattr(
@@ -1062,17 +1081,13 @@ def validate_external_inputs(
             checks,
             stage_name="hydrography",
             input_name="registered Bronze NHN GeoPackage",
-            path=source_registry.resolve_bronze_path(
-                config.hydrography.source_id
-            ),
+            path=source_registry.resolve_bronze_path(config.hydrography.source_id),
         )
         check_required_file(
             checks,
             stage_name="hydrography",
             input_name="registered NHN metadata XML",
-            path=source_registry.resolve_metadata_path(
-                config.hydrography.source_id
-            ),
+            path=source_registry.resolve_metadata_path(config.hydrography.source_id),
         )
         check_required_file(
             checks,
@@ -1131,9 +1146,7 @@ def validate_external_inputs(
             checks,
             stage_name="aboriginal_lands",
             input_name="registered Aboriginal Lands acquisition manifest",
-            path=source_registry.resolve_acquisition_manifest_path(
-                penalty.source_id
-            ),
+            path=source_registry.resolve_acquisition_manifest_path(penalty.source_id),
         )
         check_required_file(
             checks,
@@ -1214,6 +1227,59 @@ def validate_external_inputs(
             status=status,
             details=details,
         )
+
+    if "fuel_supply" in stage_modules:
+        fuel = stage_modules["fuel_supply"]
+        path = PROJECT_ROOT / "config/canoe_fuel/silver.toml"
+        try:
+            fuel.prepare_inputs(path)
+            status, details = "found", None
+        except (OSError, ValueError, KeyError) as exc:
+            status, details = "invalid", str(exc)
+        add_external_input_check(
+            checks, stage_name="fuel_supply",
+            input_name="verified EIA Bronze and controlled economic/physical inputs",
+            path=path, status=status, details=details,
+        )
+
+    if config.renewables_enabled and "atb_subset" in stage_modules:
+        path = PROJECT_ROOT / "config/atb/renewable_families_2025.toml"
+        try:
+            stage_modules["atb_subset"].validate_atb_inputs(path)
+            status, details = "found", None
+        except (OSError, ValueError, KeyError) as exc:
+            status, details = "invalid", str(exc)
+        add_external_input_check(
+            checks, stage_name="atb_subset", input_name="verified ATB Bronze source",
+            path=path, status=status, details=details,
+        )
+        settings_path = PROJECT_ROOT / config.renewables_config
+        try:
+            settings = tomllib.loads(settings_path.read_text(encoding="utf-8"))
+            for key in ("technology_crosswalk", "atb_subset", "atb_selection_manifest"):
+                if not isinstance(settings[key], str) or not settings[key]:
+                    raise ValueError(f"Renewable {key} must be a nonempty path.")
+            check_required_file(
+                checks, stage_name="renewables_atlite", input_name="renewable technology crosswalk",
+                path=PROJECT_ROOT / settings["technology_crosswalk"],
+            )
+            status, details = "found", None
+        except (OSError, ValueError, KeyError) as exc:
+            status, details = "invalid", str(exc)
+        add_external_input_check(
+            checks, stage_name="renewables_atlite", input_name="renewable settings",
+            path=settings_path, status=status, details=details,
+        )
+
+    if config.existing_ng_row.enabled:
+        from geocanoe.acquisition.gem_pipelines import verify_package
+        package = PROJECT_ROOT / "data_files/raw/existing_natural_gas_pipelines/gem" / config.existing_ng_row.snapshot_id
+        try:
+            verify_package(package)
+            status, details = "found", None
+        except (OSError, ValueError, KeyError) as error:
+            status, details = "invalid", f"{error}; run Bronze gem_pipelines first"
+        checks.append({"stage": "existing_ng_pipelines", "input": "verified manual GEM Bronze package", "path": package, "status": status, "details": details})
 
     print_external_input_report(checks)
 
@@ -1434,11 +1500,28 @@ def validate_requested_stages(
     positions = [canonical_order.index(stage) for stage in selected]
     if positions != sorted(positions):
         raise ValueError(
-            "Requested stages must follow the canonical silver-stage order: "
-            f"{selected}"
+            f"Requested stages must follow the canonical silver-stage order: {selected}"
         )
 
     return selected
+
+
+def validate_runtime_dependencies(
+    config: GeospatialBuildConfig, stages: Sequence[str]
+) -> None:
+    """Load optional native dependencies before any selected stage does work."""
+    if "renewables_atlite" not in stages or not getattr(config, "renewables_enabled", False):
+        return
+    try:
+        importlib.import_module("atlite")
+    except (ImportError, OSError) as exc:
+        raise ImportError(
+            "Atlite runtime preflight failed before Silver processing. "
+            "Check the renewable dependencies in this Python environment. "
+            "If Windows reports an Application Control policy block, review "
+            "Windows Security and the CodeIntegrity event log for the blocked file. "
+            f"Original error: {exc}"
+        ) from exc
 
 
 def run_silver_workflow(
@@ -1491,6 +1574,8 @@ def run_silver_workflow(
         definition.stage_order,
     )
 
+    validate_runtime_dependencies(config, selected_stages)
+
     if reset_state:
         state.reset()
 
@@ -1527,9 +1612,7 @@ def run_silver_workflow(
             print(f"Failed stage:   {stage_name}")
             print(f"Exception type: {type(exc).__name__}")
             print(f"Exception:      {exc}")
-            print(
-                f"Total elapsed:  {perf_counter() - workflow_start:,.2f} seconds"
-            )
+            print(f"Total elapsed:  {perf_counter() - workflow_start:,.2f} seconds")
             raise
 
         state.history.append(
@@ -1543,10 +1626,7 @@ def run_silver_workflow(
         )
 
     print_header("Silver-layer workflow completed")
-    print(
-        f"Completed stages: {len(state.completed_stages):,}/"
-        f"{len(selected_stages):,}"
-    )
+    print(f"Completed stages: {len(state.completed_stages):,}/{len(selected_stages):,}")
     print(f"Total elapsed:    {perf_counter() - workflow_start:,.2f} seconds")
     print_stage_timing(state.history)
 
@@ -1620,7 +1700,9 @@ def verify_silver_build(
     expected = set(expected_stages)
     missing_completed = sorted(expected - state.completed_stages)
     missing_results = sorted(expected - set(state.stage_results))
-    failed_records = [record for record in state.history if record["status"] != "completed"]
+    failed_records = [
+        record for record in state.history if record["status"] != "completed"
+    ]
 
     history_stage_counts = {
         stage: sum(record["stage"] == stage for record in state.history)
@@ -1633,7 +1715,6 @@ def verify_silver_build(
     processed_root = DATA_FILES / "processed"
     processed_directories = {
         "processed root": processed_root,
-        "legacy inputs": processed_root / "legacy_inputs",
         "emissions": processed_root / "emissions",
         "costs": processed_root / "costs",
         "basemaps": processed_root / "basemaps",
@@ -1732,7 +1813,9 @@ def verify_silver_build(
         errors.append(f"No files were found under {processed_root}")
 
     if errors:
-        raise RuntimeError("Silver build verification failed:\n  - " + "\n  - ".join(errors))
+        raise RuntimeError(
+            "Silver build verification failed:\n  - " + "\n  - ".join(errors)
+        )
 
     print("\nSilver build verification passed.")
 
@@ -1751,6 +1834,62 @@ def default_config_path() -> Path:
         CONFIG_DIR / "build_profiles" / "provinces_only.toml",
     )
     return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+def validate_existing_renewable_basemaps(config, directory=None):
+    """Validate persisted basemap inputs for an explicit renewables-only resume."""
+    import geopandas as gpd
+    import numpy as np
+    from geocanoe.geospatial.basemaps import basemap_key
+
+    directory = (
+        Path(directory)
+        if directory is not None
+        else DATA_FILES / "processed" / "basemaps"
+    )
+    if (
+        config.basemaps.geographic_resolutions_deg
+        or not config.basemaps.projected_resolutions_km
+    ):
+        raise ValueError("Renewables resume requires projected basemap resolutions.")
+    validated = []
+    for resolution in config.basemaps.projected_resolutions_km:
+        key = basemap_key(
+            grid_type="projected",
+            resolution=float(resolution),
+            keep_method=config.basemaps.keep_method,
+        )
+        path = directory / f"{config.study_area.label}_basemap_{key}.gpkg"
+        frame = gpd.read_file(path, layer="regions")
+        expected = {
+            "study_area": config.study_area.label,
+            "province_codes": ",".join(config.study_area.provinces),
+            "grid_type": "projected",
+            "keep_method": config.basemaps.keep_method,
+        }
+        if frame.empty or frame.crs is None or frame.crs.to_epsg() != 3347:
+            raise ValueError(f"Invalid persisted renewable basemap: {path}")
+        for column, value in expected.items():
+            if column not in frame or not frame[column].eq(value).all():
+                raise ValueError(
+                    f"Persisted basemap {column} does not match build profile: {path}"
+                )
+        if (
+            "resolution_km" not in frame
+            or not np.allclose(frame.resolution_km, resolution)
+            or "region" not in frame
+            or frame.region.isna().any()
+            or frame.region.duplicated().any()
+            or frame.geometry.isna().any()
+            or frame.geometry.is_empty.any()
+            or not frame.geometry.is_valid.all()
+        ):
+            raise ValueError(
+                f"Invalid persisted renewable basemap regions/resolution: {path}"
+            )
+        print(f"Validated existing basemap: {path} ({len(frame):,} regions)")
+        validated.append(path)
+    return validated
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1780,6 +1919,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--reuse-existing-basemaps",
+        action="store_true",
+        help="For --stages renewables_atlite only: validate and reuse existing basemaps from this profile.",
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
         help=(
@@ -1806,6 +1950,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     build_config = load_geospatial_build_config(config_path)
     print_build_config(build_config)
+    validate_runtime_dependencies(
+        build_config, tuple(args.stages) if args.stages else SILVER_STAGE_ORDER
+    )
     stage_modules = import_stage_modules(STAGE_MODULE_NAMES)
     definition = SilverWorkflowDefinition(
         stage_order=SILVER_STAGE_ORDER,
@@ -1819,17 +1966,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     print_workflow_summary(definition)
     validate_external_inputs(build_config, stage_modules)
 
+    selected_stages = tuple(args.stages) if args.stages else definition.stage_order
+    if args.reuse_existing_basemaps:
+        if selected_stages != ("renewables_atlite",):
+            raise ValueError(
+                "--reuse-existing-basemaps requires --stages renewables_atlite only."
+            )
+        validate_existing_renewable_basemaps(build_config)
+
     if args.validate_only:
         print("\nSilver workflow validation passed. No stages were executed.")
         return
 
     selected_stages = tuple(args.stages) if args.stages else definition.stage_order
     state = SilverWorkflowState.empty()
+    if args.reuse_existing_basemaps:
+        state.completed_stages.add("basemaps")
+        selected_stages = ("atb_subset", "renewables_atlite")
     run_silver_workflow(
         config=build_config,
         definition=definition,
         state=state,
         stages=selected_stages,
+        reset_state=False,
     )
     verify_silver_build(
         config=build_config,

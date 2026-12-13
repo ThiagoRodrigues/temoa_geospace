@@ -26,6 +26,9 @@ from pathlib import Path
 import pandas as pd
 from openpyxl.utils import get_column_letter
 
+from geocanoe.analysis.pipeline_capacity import build_pipeline_capacity_summary
+from geocanoe.analysis.flow_units import commodity_units, label_flow_units
+from geocanoe.analysis.selections import load_selection, region_matches
 from geocanoe.paths import find_project_root
 
 
@@ -60,6 +63,13 @@ DEFAULT_WORKBOOK_NAME = "output_tables.xlsx"
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_COLUMNS = 16_384
 CO2_STORAGE_SUMMARY_SHEET = "CO2StorageSummary"
+PIPELINE_CAPACITY_SUMMARY_SHEET = "PipelineCapacitySummary"
+
+
+def _normalized_table_name(name: str) -> str:
+    """Normalize legacy and TEMOA v4 table-name conventions."""
+
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
 
 
 # =============================================================================
@@ -431,11 +441,48 @@ def build_co2_storage_summary(flow_out: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def build_gasoline_supply_summary(flow_out: pd.DataFrame) -> pd.DataFrame:
+    """Report delivered synthetic fuel and ethos fallback supply separately.
+
+    Values are representative annual tonnes of gasoline, not carbon emissions.
+    """
+    categories = {"GSL_DEMAND": "gasoline_delivery_via_gsl",
+                  "GSL_BACKUP": "ethos_backup_delivery"}
+    selected = flow_out.loc[flow_out.tech.isin(categories)].copy()
+    selected["supply_route"] = selected.tech.map(categories)
+    selected["annual_gasoline_tonnes"] = pd.to_numeric(selected.flow, errors="raise")
+    groups = [c for c in ["scenario", "period", "region", "tech", "supply_route"] if c in selected]
+    return selected.groupby(groups, as_index=False)["annual_gasoline_tonnes"].sum()
+
+
+def build_carbon_accounting_summary(flow_out: pd.DataFrame, coefficients: pd.DataFrame) -> pd.DataFrame:
+    """Report annual facility baseline, captured/stored flows and priced releases.
+
+    Regional rows include transport; conservation is assessed over the whole
+    system. Captured flow is an intermediate metric, not additional abatement.
+    """
+    keys = [c for c in ["scenario", "period", "region"] if c in flow_out]
+    categories = {"CO2_BASELINE": "facility_baseline", "CO2_CAP": "captured",
+                  "CO2_INJECT": "stored"}
+    selected = flow_out.loc[flow_out.tech.isin(categories)].copy()
+    selected["metric"] = selected.tech.map(categories)
+    selected["annual_carbon_tonnes"] = pd.to_numeric(selected.flow, errors="raise")
+    relevant = coefficients.loc[coefficients.emis_comm.eq("co2_facility_emission")]
+    join = ["region", "input_comm", "tech", "vintage", "output_comm"]
+    emissions = flow_out.merge(relevant[join + ["activity"]], on=join, how="inner", validate="many_to_one")
+    emissions["annual_carbon_tonnes"] = emissions.flow * emissions.activity
+    emissions["metric"] = "facility_atmospheric_emissions"
+    values = pd.concat([selected, emissions], ignore_index=True)
+    return values.groupby(keys + ["metric"], as_index=False)["annual_carbon_tonnes"].sum()
+
+
 def export_output_tables(
     db_path: Path,
     output_dir: Path,
     tables: list[str] | None = None,
     skip_empty: bool = True,
+    selection_path: Path | None = None,
+    transport: str = "touching",
 ) -> list[Path]:
     """Export selected CANOE/TEMOA output tables to one Excel workbook.
 
@@ -465,6 +512,11 @@ def export_output_tables(
         in the database are selected.
     skip_empty : bool, default=True
         Whether to skip selected tables containing no rows.
+    selection_path : Path | None, default=None
+        Run-bound JSON selection. Tables without a region column are skipped.
+    transport : str, default="touching"
+        Include transport corridors touching, within, or crossing the selection
+        boundary. Selected node rows are included in every mode.
 
     Returns
     -------
@@ -486,6 +538,11 @@ def export_output_tables(
     if not db_path.exists():
         raise FileNotFoundError(f"SQLite database not found: {db_path}")
 
+    selection = load_selection(selection_path, db_path) if selection_path else None
+    selected_regions = set(selection["regions"]) if selection else set()
+    if transport not in {"touching", "within", "boundary"}:
+        raise ValueError("Unknown transport selection mode.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / DEFAULT_WORKBOOK_NAME
 
@@ -500,18 +557,51 @@ def export_output_tables(
     used_sheet_names: set[str] = set()
     written_tables = 0
     flow_out_for_storage_summary: pd.DataFrame | None = None
+    net_capacity_for_pipeline_summary: pd.DataFrame | None = None
 
     with sqlite3.connect(db_path) as connection:
+        archived_units, registry_units = commodity_units(connection)
+        unit_audits: list[pd.DataFrame] = []
+        all_table_names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
         with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+            if selection:
+                metadata = pd.DataFrame({
+                    "region": selection["regions"],
+                    "selection": selection["name"],
+                    "database": selection["database"],
+                    "transport_mode": transport,
+                })
+                metadata.to_excel(writer, sheet_name="RegionSelection", index=False)
+                used_sheet_names.add("RegionSelection")
             for table in selected_tables:
                 if table not in existing_tables:
                     print(f"[Skip] Table not found: {table}")
                     continue
 
-                df = pd.read_sql_query(f'SELECT * FROM "{table}"', connection)
+                quoted_table = table.replace('"', '""')
+                df = pd.read_sql_query(f'SELECT * FROM "{quoted_table}"', connection)
+                if selection:
+                    if "region" not in df.columns:
+                        print(f"[Skip] No regional scope: {table}")
+                        continue
+                    df = df.loc[df["region"].map(
+                        lambda value: region_matches(value, selected_regions, transport)
+                    )].copy()
 
-                if table == "OutputFlowOut":
+                normalized_table = _normalized_table_name(table)
+                df, unit_audit = label_flow_units(df, table, archived_units, registry_units)
+                if not unit_audit.empty:
+                    unit_audits.append(unit_audit)
+                if normalized_table == "outputflowout":
                     flow_out_for_storage_summary = df.copy()
+                if normalized_table == "outputnetcapacity":
+                    net_capacity_for_pipeline_summary = df.copy()
 
                 if df.empty and skip_empty:
                     print(f"[Skip] Empty table: {table}")
@@ -526,10 +616,29 @@ def export_output_tables(
 
                 print(
                     f"[Exported] {table}: {len(df):,} row(s) "
-                    f"→ {output_path.name} [{sheet_name}]"
+                    f"-> {output_path.name} [{sheet_name}]"
                 )
 
+            if unit_audits:
+                audit = pd.concat(unit_audits, ignore_index=True)
+                sheet = make_excel_sheet_name("FlowUnitAudit", used_sheet_names)
+                audit.to_excel(writer, sheet_name=sheet, index=False)
+                format_excel_sheet(writer, sheet, audit)
+
             if flow_out_for_storage_summary is not None:
+                flow = flow_out_for_storage_summary
+                summaries = {"GasolineSupplySummary": build_gasoline_supply_summary(flow)}
+                if flow["tech"].eq("CO2_BASELINE").any():
+                    coefficients = pd.read_sql_query('SELECT * FROM emission_activity', connection)
+                    summaries["CO2AccountingSummary"] = build_carbon_accounting_summary(flow, coefficients)
+                for title, summary in summaries.items():
+                    if summary.empty and skip_empty:
+                        continue
+                    validate_excel_sheet_size(title, summary)
+                    sheet = make_excel_sheet_name(title, used_sheet_names)
+                    summary.to_excel(writer, sheet_name=sheet, index=False)
+                    format_excel_sheet(writer, sheet, summary)
+                    written_tables += 1
                 storage_summary = build_co2_storage_summary(
                     flow_out_for_storage_summary
                 )
@@ -556,7 +665,50 @@ def export_output_tables(
                     print(
                         f"[Exported] {CO2_STORAGE_SUMMARY_SHEET}: "
                         f"{len(storage_summary):,} row(s) "
-                        f"→ {output_path.name} [{sheet_name}]"
+                        f"-> {output_path.name} [{sheet_name}]"
+                    )
+
+            eos_matches = [
+                name
+                for name in all_table_names
+                if _normalized_table_name(name) == "costinvesteos"
+            ]
+            if net_capacity_for_pipeline_summary is not None and len(eos_matches) == 1:
+                quoted_eos = eos_matches[0].replace('"', '""')
+                eos_capacity = pd.read_sql_query(
+                    "SELECT tech_or_group, segment, "
+                    "MIN(capacity_lower) AS capacity_lower, "
+                    "MAX(capacity_upper) AS capacity_upper "
+                    f'FROM "{quoted_eos}" '
+                    "WHERE tech_or_group LIKE '%_PIPE' "
+                    "GROUP BY tech_or_group, segment "
+                    "ORDER BY tech_or_group, segment",
+                    connection,
+                )
+                pipeline_summary = build_pipeline_capacity_summary(
+                    net_capacity_for_pipeline_summary,
+                    eos_capacity,
+                )
+                if not pipeline_summary.empty or not skip_empty:
+                    validate_excel_sheet_size(
+                        PIPELINE_CAPACITY_SUMMARY_SHEET,
+                        pipeline_summary,
+                    )
+                    sheet_name = make_excel_sheet_name(
+                        PIPELINE_CAPACITY_SUMMARY_SHEET,
+                        used_sheet_names,
+                    )
+                    pipeline_summary.to_excel(
+                        writer,
+                        sheet_name=sheet_name,
+                        index=False,
+                    )
+                    format_excel_sheet(writer, sheet_name, pipeline_summary)
+                    written_tables += 1
+                    print(
+                        f"[Exported] {PIPELINE_CAPACITY_SUMMARY_SHEET}: "
+                        f"{len(pipeline_summary):,} row(s) "
+                        f"-> {output_path.name} [{sheet_name}]"
                     )
 
     if written_tables == 0:
@@ -633,6 +785,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Write empty Output* tables instead of skipping them.",
     )
+    parser.add_argument("--selection", type=Path, help="Saved region-selection JSON for this run.")
+    parser.add_argument("--transport", choices=["touching", "within", "boundary"], default="touching",
+                        help="Which transport corridors to include with selected node regions.")
 
     return parser.parse_args()
 
@@ -663,6 +818,10 @@ def main() -> None:
         selected_run, db_path = select_run_database(args.output_root)
         output_dir = args.out or selected_run / "excel_outputs"
 
+    if args.selection and args.out is None:
+        selection = load_selection(args.selection, db_path)
+        output_dir = db_path.parent / "region_selections" / selection["name"] / "excel_outputs"
+
     print("\nExcel export configuration")
     print("--------------------------")
     print(f"Database: {db_path}")
@@ -673,6 +832,8 @@ def main() -> None:
         output_dir=output_dir,
         tables=args.tables,
         skip_empty=not args.include_empty,
+        selection_path=args.selection,
+        transport=args.transport,
     )
 
     print("\nExcel export complete.")

@@ -1,16 +1,42 @@
 # Geospatial-CANOE
 
-Geospatial-CANOE extends the CANOE/TEMOA energy-system modelling framework with a modular geospatial data, schema, execution, and analysis pipeline. It converts Canadian boundary, road, emissions, demand, technology, and cost data into a spatial graph, encodes that graph as a CANOE/TEMOA-compatible SQLite database, executes model scenarios, and provides post-solve exports and interactive maps.
+[**GeoCANOE Documentation**](https://andrew-vigars.github.io/temoa_geospace/)
 
-The repository is an active research codebase. The current implementation uses the TEMOA v3-compatible CANOE backend and introduces mixed-integer formulations where transport infrastructure requires economies of scale, particularly for pipelines. Migration to TEMOA v4 is planned after the geospatial workflow is stable.
+Geospatial-CANOE extends the CANOE/TEMOA energy-system modelling framework with
+a modular Canadian geospatial data, schema, execution, and analysis pipeline.
+It assembles spatial networks, energy demand, renewable-resource profiles,
+technology costs, emissions, and geological-storage evidence; encodes them in a
+TEMOA-compatible SQLite database; executes scenarios; and produces auditable
+post-solve exports and maps.
+
+The current development branch runs on the TEMOA v4 backend. New installations
+obtain a pinned TEMOA v4 revision through the root package metadata, and model
+execution uses the installed package's Python API rather than a vendored source
+tree. The codebase remains active research software: workflow contracts are
+versioned and tested, but the public API is not yet stable.
+
+## Documentation
+
+- Start with the [quickstart](docs/quickstart.md) for the shortest path through
+  installation, data preparation, model construction, and execution.
+- Use [Get started](docs/get-started.md) to choose the workflow that matches a
+  new user, data developer, model developer, or sensitivity-analysis task.
+- Read [What is GeoCANOE?](docs/what-is-geocanoe/overview.md) for the project
+  boundary, [model architecture](docs/what-is-geocanoe/model-architecture.md)
+  for the Bronze/Silver/Gold design, and the [data guide](docs/data-guide/index.md)
+  for source-to-model transformations.
+- Consult the detailed [geospatial methodology](docs/geospatial/index.md) and
+  [model-run records](docs/model-runs/index.md) when reviewing assumptions or
+  reproducing structural sensitivity decisions.
 
 ## Release and handoff history
 
 The `v0.7.0` tag marks the completed orchestration and scenario-management
-release. The current `geo-dev` branch builds on that release with national NHN
-Bronze and Silver workflows, Aboriginal Lands acquisition, and the generalized
-geospatial source registry. Package metadata remains at `0.7.0` until the next
-release is prepared.
+release. The current `geo-dev` branch is the `v0.8.0` release candidate. It
+completes the operational transition to TEMOA v4 and substantially expands the
+national data, renewable-resource, economic, carbon-policy, geological-storage,
+provenance, and documentation workflows. Package metadata and the importable
+version are now `0.8.0`; the release tag and upstream PR are separate steps.
 
 | Version | Milestone |
 | --- | --- |
@@ -23,19 +49,51 @@ release is prepared.
 | `v0.5.0` | Migration of the active implementation into the `src/geocanoe` package |
 | `v0.6.0` | Geological CO2 storage workflow, registry migration, diagnostics refactor, typing, and contract tests |
 | `v0.7.0` | Bronze orchestration, scenario-aware Gold identities and manifests, scenario-selected resolutions, sample configurations, legacy gasoline opt-in, and multi-resolution batch scenarios |
+| `v0.8.0` *(release candidate)* | Operational TEMOA v4 execution; national renewable resource and land-eligibility modelling; ATB technology and cost integration; shared CAD2020 economics; explicit carbon accounting and policy controls; quantitative geological-storage capacity mapping; expanded provenance, validation, and documentation |
 
 This history describes research-code milestones rather than a stable public API.
 The Git tags preserve the detailed commit boundaries, while this summary gives
 new maintainers the architectural progression needed to interpret the current
 workflow.
 
-### Post-`v0.7.0` development
+### `v0.8.0` release-candidate scope
 
-Current development adds national hydrography evidence, Aboriginal Lands
-acquisition, and schema-v2 geospatial source metadata without changing the
-published package version. Release preparation should continue to verify the
-locked environment, package metadata, lint checks, and the complete GeoCANOE
-test suite before creating the next tag.
+The candidate release includes:
+
+- execution against an installed, pinned TEMOA v4 package, with solver
+  configuration generated from the active TEMOA installation;
+- seventeen orchestrated Bronze acquisition and verification stages, including national land
+  cover, protected areas, existing wind and solar facilities, ERA5 weather,
+  ATB technology data, economics, hydrography, roads, emissions, storage,
+  conventional fuel prices, and the pinned GEM gas-pipeline source;
+- an Atlite-based national wind and solar workflow with auditable land
+  exclusions, regional capacity bounds, hourly profiles, ATB 2025 technology
+  options, and resource-assigned T1-T4 wind designs;
+- shared currency conversion and inflation policy targeting CAD2020 costs;
+- controlled Python H2 engineering inputs and independently fitted greenfield
+  and no-ROW CAPEX curves, with shared-boundary GEM corridor evidence and
+  scenario-selected ROW and spatial penalty policies;
+- conventional gasoline-price normalization and national synthetic-gasoline
+  share scenarios;
+- explicit carbon-flow accounting, minimum-storage and emissions-price policy
+  modes, and P50 geological-storage capacity bounds;
+- stronger run identities, manifests, contracts, provenance, diagnostics, and
+  independent renewable-output validation; and
+- a CANOE-like documentation hierarchy with data guides, architecture notes,
+  model-run records, and structural sensitivity rationale.
+
+Before tagging, update `pyproject.toml` and `src/geocanoe/__init__.py` together,
+regenerate the dependency lock if required, verify the installed TEMOA revision,
+run linting and the agreed test suite, and confirm a representative end-to-end
+build and solve. This README does not itself declare the release published.
+The coordinated version bump prepares `0.8.0` for review; it does not create
+a release tag or publish an upstream PR.
+
+The release-preparation checks use the maintainer's local TEMOA checkout; the
+portable TEMOA dependency pin is unchanged. Static typing passes with
+`python -m mypy` across the package, compatibility scripts and diagnostics.
+The version bump alone does not certify a clean release gate; retain the
+test, dependency, documentation and build checks before tagging.
 
 ## Current capabilities
 
@@ -43,21 +101,36 @@ The workflow currently supports:
 
 - configurable Canadian study areas defined by province and territory;
 - geographic grids in EPSG:4326 and projected grids in EPSG:3347;
-- centroid-based cell retention and rook adjacency;
+- centroid-based cell retention with eligible NRN road-corridor rescue, and rook adjacency;
 - orchestrated Bronze acquisition for boundaries, Aboriginal Lands, roads,
-  hydrography, emissions, and geological-storage evidence;
+  hydrography, emissions, geological-storage evidence, renewable siting,
+  weather, ATB technology data, and economics;
 - filtered National Road Network backbone, primary-freight, and freight-access layers;
 - registered NHN waterbody and watercourse filtering, clipping, provenance,
   summaries, and previews;
 - Silver impedance evidence derived from Aboriginal Lands, population density,
   and NHN hydrography, with resolution-matched edge cost multipliers;
-- weak and strong road-connectivity mapping;
+- strong road-connectivity mapping, with the earlier weak heuristic retained
+  for reproducibility;
 - province assignment and graph-node snapping for legacy point inputs;
 - preprocessing of 2024 large-facility greenhouse-gas emissions;
 - acquisition of a selected CanCO₂ unified-storage release from a local sibling repository;
 - mapping of unified geological-storage evidence onto each configured onshore basemap;
-- topology-independent hydrogen-pipeline cost preprocessing and curve fitting;
-- graph-based pipeline, truck, and electricity-transmission links;
+- quantitative P50 geological-storage eligibility and regional capacity bounds;
+- national ERA5 weather preparation and Atlite wind/solar conversion;
+- land-cover, protected-area, and existing-facility renewable exclusions;
+- region-level renewable profiles, eligible-area capacity bounds, and ATB 2025
+  wind and solar cost integration;
+- selectable or resource-assigned T1-T4 wind power-curve representations;
+- shared CAD2020 currency and inflation conversion with versioned source data;
+- explicit carbon accounting with optional minimum-storage targets or
+  atmospheric emissions prices;
+- controlled Python H2 pipeline engineering tables, workbook parity verification,
+  and topology-independent greenfield/no-ROW curve fitting;
+- existing natural-gas route catalogs and shared-boundary corridor evidence for
+  configurable ROW CAPEX policies;
+- conventional gasoline prices and configurable national synthetic supply shares;
+- graph-based pipeline, truck, and optional electricity-transmission links;
 - schema encoding into a CANOE/TEMOA SQLite database;
 - timestamped single-scenario execution with archived inputs, solved databases, provenance records, and Excel exports;
 - ordered batch execution of multiple CANOE/TEMOA configurations;
@@ -86,16 +159,19 @@ The tree below is intentionally curated. It shows the active project architectur
 ```text
 Geospatial-CANOE/
 ├── README.md
-├── pyproject.toml                 Package and dynamic dependency mapping
-├── requirements.txt               Geospatial runtime requirements
-├── requirements-dev.txt           Geospatial development requirements
+├── pyproject.toml                 Package metadata and authoritative dependencies
+├── requirements.txt               Compatibility installer for the base project
+├── requirements-dev.txt           Compatibility installer for the dev extra
 ├── requirements-lock.txt          Optional reproducibility constraints
 │
 ├── config/
 │   ├── build_profiles/
 │   │   └── *.toml                 Geospatial preprocessing profiles
-│   └── batch_profiles/
-│       └── *.toml                 Ordered model-run batches
+│   ├── batch_profiles/            Ordered model-run batches
+│   ├── atb/                       ATB source and technology-family selections
+│   ├── economics/                 Currency and inflation source policy
+│   ├── era5/                      Weather acquisition extents and years
+│   └── renewables/                Atlite, land, resource, and technology settings
 │
 ├── data_files/
 │   ├── raw/                       External and downloaded source datasets
@@ -103,10 +179,14 @@ Geospatial-CANOE/
 │   │   ├── basemaps/
 │   │   ├── canco2_storage/          Acquired external CanCO₂ Silver release
 │   │   ├── emissions/
+│   │   ├── economics/
+│   │   ├── era5/
+│   │   ├── land_cover/
 │   │   ├── nhn/                      National NHN hydrographic features
 │   │   ├── nrn/
+│   │   ├── protected_areas/
 │   │   └── residential/              Census DA boundaries and population table
-│   ├── models/                    Controlled engineering and cost workbooks
+│   ├── models/                    Controlled engineering TOML, prepared CSVs and reference workbooks
 │   │   └── cost_models/
 │   ├── processed/                 Durable workflow checkpoints
 │   │   ├── basemaps/
@@ -118,10 +198,11 @@ Geospatial-CANOE/
 │   │   ├── graph/
 │   │   ├── legacy_inputs/
 │   │   ├── nrn/
+│   │   ├── renewables/                Immutable national VRE run bundles
 │   │   ├── road_connectivity/
 │   │   └── schema/
-│   ├── CANOE_geospatial.sqlite    Baseline CANOE/TEMOA database
-│   ├── canoe_dataset_schema.sql   Base relational schema
+│   ├── CANOE_geospatial.sqlite    Legacy v3 database retained for migration reference
+│   ├── canoe_dataset_schema.sql   Legacy v3 schema retained for migration reference
 │   └── *.csv                      Other model input tables
 │
 ├── registry/                      User-managed registered model inputs
@@ -137,7 +218,7 @@ Geospatial-CANOE/
 │
 ├── src/
 │   └── geocanoe/
-│       ├── acquisition/           Eight Bronze source-acquisition modules
+│       ├── acquisition/           Seventeen orchestrated Bronze acquisition/verification modules
 │       │   └── co2_storage.py     Local CanCO₂ release acquisition
 │       ├── analysis/              Folium maps and output-table exports
 │       ├── config/                Build-profile parsing and validation
@@ -148,7 +229,7 @@ Geospatial-CANOE/
 │       ├── execution/             Silver orchestration, single runs, and batches
 │       ├── geospatial/            Basemaps, impedance, adjacency, roads, connectivity
 │       │   └── co2_storage.py     Storage-to-basemap integration and previews
-│       ├── preprocessing/         Legacy input harmonization
+│       ├── preprocessing/         Demand, economics, ATB, and renewable workflows
 │       ├── registry/              Dataset/stage metadata
 │       ├── schema/                CANOE/TEMOA encoding and database utilities
 │       └── paths.py               Shared repository-root discovery
@@ -157,56 +238,272 @@ Geospatial-CANOE/
 │   ├── batch_run.py
 │   ├── build_bronze.py
 │   ├── build_schema.py
+│   ├── build_schema_set.py
 │   ├── build_silver.py
 │   ├── create_map_folium.py
 │   ├── export_output_tables.py
-│   └── main_run.py
+│   ├── main_run.py
+│   └── validate_renewables_run.py
 │
+├── docs/                         User guides, methods, sources, and run records
 ├── diagnostics/                  Input, balance, and run-audit utilities
 ├── notebooks/                    Exploratory and development notebooks
 ├── output_files/                 Timestamped optimization runs
 ├── legacy_workflow/              Superseded workflow implementations
-└── temoa/                        CANOE/TEMOA optimization backend
+└── requirements-lock.txt         Resolved direct and transitive environment
 ```
 
 Active reusable code belongs under `src/geocanoe/`. Generated intermediate products belong under `data_files/processed/`, while solved scenarios and run provenance belong under `output_files/`.
 
 ## Installation
 
-The root `pyproject.toml` is the canonical package and installation interface
-for Geospatial-CANOE. Setuptools dynamically combines the root requirement
-fragments with the corresponding files from the bundled TEMOA backend, so no
-separate requirements-file installation is needed.
+### What you need before starting
 
-The normal installation reads `requirements.txt` and `temoa/requirements.txt`.
-Together, these provide the complete research environment for acquiring and
-processing data, building and solving CANOE/TEMOA models, and analysing model
-outputs. The `dev` extra additionally reads `requirements-dev.txt` and
-`temoa/requirements-dev.txt`, extending that research environment with the
-deeper contributor, testing, and notebook toolchain. Updating the bundled TEMOA
-checkout therefore updates the backend dependency set used by the next
-installation.
+Use Python 3.12 for the documented and tested environment. Although the package
+metadata accepts later Python releases, the pinned scientific dependencies and
+TEMOA integration should not be assumed compatible with a newer interpreter
+until that interpreter has been tested here.
 
-Dependencies imported directly by `geocanoe` are declared in the root runtime
-fragment even when TEMOA currently requires the same package. This keeps the
+You need:
+
+- a 64-bit Python 3.12 installation;
+- [Git](https://git-scm.com/downloads), because both the repository and the
+  pinned TEMOA dependency are obtained from Git;
+- enough disk space for the selected source data and generated products;
+- internet access during installation and any Bronze acquisition that downloads
+  external data; and
+- optionally, a valid Gurobi licence for solver configurations that select
+  Gurobi. Temoa's HiGHS backend does not require a Gurobi licence.
+
+Do not install GeoCANOE packages into the system-wide Python environment. The
+steps below create a project-local virtual environment named `.venv`. It keeps
+GeoCANOE's pinned packages isolated from other Python projects, is already
+ignored by Git, and can be deleted and recreated if an installation becomes
+damaged.
+
+### Windows: first-time installation
+
+These instructions use PowerShell and are the recommended path for new users.
+
+#### 1. Install Python 3.12 and Git
+
+Install the official [Python install manager](https://www.python.org/downloads/)
+from Python.org or the Microsoft Store. Open a **new** PowerShell window after
+installation and install the Python 3.12 runtime:
+
+```powershell
+py install 3.12
+py -V:3.12 --version
+```
+
+The second command must report `Python 3.12.x`. If `py install` is unavailable,
+follow the official [Using Python on Windows](https://docs.python.org/3/using/windows.html)
+instructions to install the manager, then reopen PowerShell.
+
+Install [Git for Windows](https://git-scm.com/download/win), accept its normal
+command-line integration, reopen PowerShell, and verify it:
+
+```powershell
+git --version
+```
+
+#### 2. Obtain the repository
+
+Choose a parent folder for research repositories, clone GeoCANOE, and enter its
+root directory:
+
+```powershell
+git clone https://github.com/andrew-vigars/temoa_geospace.git
+Set-Location temoa_geospace
+git switch geo-dev
+```
+
+If you received the repository by another method, open PowerShell in the folder
+that contains `pyproject.toml` and `README.md`. All remaining installation
+commands must be run from that folder. The `git switch geo-dev` command selects
+the v0.8.0 release-candidate branch; after v0.8.0 is published, release users
+should select the `v0.8.0` tag or the documented release branch instead.
+
+#### 3. Create the virtual environment
+
+Explicitly use Python 3.12 so another installed Python version is not selected:
+
+```powershell
+py -V:3.12 -m venv .venv
+```
+
+This creates `.venv` inside the repository. It does not install GeoCANOE yet.
+
+#### 4. Activate the virtual environment
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+The prompt should now begin with `(.venv)`. If PowerShell reports that script
+execution is disabled, allow activation for only the current PowerShell process
+and try again:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+Verify that `python` now resolves inside this repository and is version 3.12:
+
+```powershell
+python --version
+(Get-Command python).Source
+```
+
+The path from the second command should end in `.venv\Scripts\python.exe`. Stop
+and correct the environment if it points to a global Python installation.
+
+#### 5. Install GeoCANOE
+
+First update the installer inside `.venv`:
+
+```powershell
+python -m pip install --upgrade pip
+```
+
+Choose one installation profile:
+
+```powershell
+# Core geospatial, schema, execution, diagnostics, export, and mapping workflow
+python -m pip install -e .
+
+# Full research workflow, including renewables, ERA5, and cloud-source support
+python -m pip install -e ".[renewables,era5,cloud]"
+
+# Full contributor environment, including tests, linting, typing, and notebooks
+python -m pip install -e ".[renewables,era5,cloud,dev]"
+```
+
+Run only one of these commands. Most users reproducing the current national
+model should choose the second. Developers should choose the third. The `-e`
+means *editable*: changes made to this checkout are immediately visible to the
+installed package.
+
+Installation retrieves the pinned TEMOA v4 revision declared in
+`pyproject.toml`; no separate TEMOA clone is needed for normal use.
+
+#### 6. Verify the installation
+
+```powershell
+python -m pip check
+python -c "import sys, geocanoe, temoa; print(sys.executable); print(sys.version); print('GeoCANOE', geocanoe.__version__); print('Temoa', temoa.__file__)"
+geocanoe-build-bronze --help
+```
+
+Successful verification shows the `.venv` Python path, Python 3.12, the
+GeoCANOE version, an installed TEMOA path, and the Bronze command help without
+an import error. The candidate branch reports GeoCANOE `0.8.0`.
+
+#### 7. Select `.venv` in Visual Studio Code
+
+Install Microsoft's
+[Python extension for VS Code](https://marketplace.visualstudio.com/items?itemName=ms-python.python)
+if it is not already installed. Open the repository folder in VS Code, open the
+Command Palette with `Ctrl+Shift+P`, run **Python: Select Interpreter**, and
+select `.venv\Scripts\python.exe`. If the interpreter is not listed, choose
+**Enter interpreter path** and browse to that file. Open a new terminal
+afterward; VS Code should activate the environment automatically. Interpreter
+selection controls running, debugging, notebooks, linting, and import discovery.
+
+Every time you open an ordinary PowerShell terminal for this repository, enter
+the repository root and reactivate the environment:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Use `deactivate` to leave it. Do not commit `.venv`, copy it to another machine,
+or move it with the repository; recreate it instead.
+
+### macOS and Linux: equivalent environment setup
+
+Install Python 3.12 and Git using the platform's official installer or package
+manager, then confirm that both commands are available. Some Linux
+distributions package virtual-environment support separately, for example as
+`python3.12-venv`.
+
+From the repository root:
+
+```bash
+python3.12 --version
+git --version
+python3.12 -m venv .venv
+source .venv/bin/activate
+python --version
+python -m pip install --upgrade pip
+python -m pip install -e ".[renewables,era5,cloud]"
+python -m pip check
+python -c "import sys, geocanoe, temoa; print(sys.executable); print(sys.version); print('GeoCANOE', geocanoe.__version__); print('Temoa', temoa.__file__)"
+```
+
+The activated `python` path should be under `.venv/bin/`. Contributors should
+install `.[renewables,era5,cloud,dev]` instead. Shell and system-library details
+vary by distribution; the Python 3.12 virtual-environment boundary and the
+GeoCANOE installation commands remain the same.
+
+### Troubleshooting installation
+
+- **`python` opens the Microsoft Store or reports the wrong version:** use
+  `py -V:3.12` while creating `.venv`, and use only `python` after activation.
+- **`No module named venv`:** install the operating system's Python 3.12 venv
+  package, then recreate `.venv`.
+- **PowerShell refuses to run `Activate.ps1`:** use the process-scoped execution
+  policy command shown above. It expires when that PowerShell window closes.
+- **`git` is not recognized:** install Git, close all terminals, open a new one,
+  and rerun `git --version` before installing GeoCANOE.
+- **`pip` installs into a user or global directory:** the virtual environment is
+  not active. Activate it and confirm the path returned by
+  `(Get-Command python).Source` or `which python`.
+- **A partial installation fails on a later retry:** keep `.venv` active and
+  rerun the selected install command. If dependency state remains inconsistent,
+  delete only `.venv`, recreate it, and reinstall; source data and code are
+  outside that directory.
+- **VS Code cannot import `geocanoe`:** select the repository's `.venv`
+  interpreter rather than a global Python or another project's environment.
+- **Gurobi reports a licence error:** select a HiGHS solver configuration or
+  install/configure a valid Gurobi licence. Installing `gurobipy` alone does not
+  provide a licence.
+
+The official Python [virtual-environment documentation](https://docs.python.org/3.12/library/venv.html)
+explains activation and environment isolation in more detail.
+
+### Installation profiles and dependency policy
+
+The root `pyproject.toml` is the canonical package and dependency interface for
+Geospatial-CANOE. Runtime dependencies, Gurobi's Python package, the pinned
+TEMOA v4 Git revision, and optional development dependencies are declared
+there. The two
+requirements files are compatibility installers only and do not duplicate the
+dependency lists. TEMOA is no longer vendored in this repository.
+
+Dependencies imported directly by `geocanoe` are declared in `pyproject.toml`
+even when TEMOA currently requires the same package. This keeps the
 GeoCANOE dependency boundary explicit and prevents a future TEMOA dependency
 change from silently removing a package that GeoCANOE still uses. Direct and
 transitive versions for the reproducible development environment are captured
 in `requirements-lock.txt`.
 
-### Standard research installation
+### Core installation reference
 
-This is the normal installation for research use. It supports the complete
-Geospatial-CANOE workflow and bundled CANOE/TEMOA model, including data
-acquisition, preprocessing, schema construction, optimization, diagnostics,
-exports, and maps. It intentionally excludes contributor-only tools.
+The core installation supports the geospatial, schema, execution, diagnostics,
+export, and mapping workflow. Renewable conversion, ERA5 acquisition, cloud
+sources, and contributor tools are deliberately separated into optional extras.
 
-From the repository root, install the complete research environment in editable
-mode:
+From the repository root, install the core environment in editable mode:
 
 ```bash
 python -m pip install -e .
 ```
+
+The default installation includes both Temoa's HiGHS backend and the Gurobi
+Python package. A valid Gurobi licence remains an external prerequisite when a
+generated or local solver configuration selects Gurobi.
 
 A successful installation should make the package importable without modifying `PYTHONPATH`:
 
@@ -214,15 +511,19 @@ A successful installation should make the package importable without modifying `
 python -c "import geocanoe; print(geocanoe.__version__)"
 ```
 
-At the current development head, the command prints `0.7.0`.
+The candidate branch prints `0.8.0`. A tagged `v0.8.0` release must also print
+`0.8.0`; a mismatched tag,
+`pyproject.toml` version, and importable version is a release blocker.
 
 Installation also provides the canonical workflow commands:
 
 | Command | Purpose |
 | --- | --- |
+| `geocanoe-configure` | Open the Silver, Gold, and TEMOA configuration interface |
 | `geocanoe-build-bronze` | Acquire Bronze source data |
 | `geocanoe-build-silver` | Validate and build Silver products |
 | `geocanoe-build-schema` | Encode a Gold CANOE/TEMOA database |
+| `geocanoe-init-temoa-config` | Generate the starter solver config from the installed TEMOA package |
 | `geocanoe-run` | Execute one encoded model scenario |
 | `geocanoe-batch` | Execute an ordered scenario batch |
 | `geocanoe-diagnostics` | Audit model inputs or solved outputs |
@@ -233,22 +534,74 @@ The files under `scripts/` and `diagnostics/check.py` remain compatibility
 wrappers for existing notebooks and automation. Package-module invocation with
 `python -m` is also supported by the corresponding implementation modules.
 
-### Contributor, testing, and notebook installation
+### Contributor, testing, and notebook reference
 
 Use this deeper environment when modifying the codebase, running the test suite,
 checking or formatting code, using pre-commit hooks, or working interactively
 with the development notebooks and Jupyter.
 
-Install Geospatial-CANOE with its development extra:
+Install the development tools alone with:
 
 ```bash
 python -m pip install -e ".[dev]"
 ```
 
-The `dev` extra preserves the complete research environment and adds testing,
-coverage, linting, type-checking, pre-commit, interactive Jupyter tooling, and
-notebook-oriented geospatial exploration packages. It is not required to run
-the canonical research workflow.
+The `dev` extra adds testing, coverage, linting, type-checking, pre-commit,
+interactive Jupyter tooling, and notebook-oriented geospatial exploration
+packages. It does not implicitly install the `renewables`, `era5`, or `cloud`
+extras. Use `.[renewables,era5,cloud,dev]` for the complete contributor
+environment.
+
+#### Temporary local TEMOA v4 development override
+
+While the TEMOA v4 model-construction patches are being developed, reviewed,
+and prepared for an upstream release, use the
+[`refactor/pyomo-model-construction`](https://github.com/andrew-vigars/temoa/tree/refactor/pyomo-model-construction)
+branch from the temporary TEMOA fork as an editable dependency. Download that
+branch with **Code > Download ZIP**, extract it beside `temoa_geospace`, and
+rename the extracted `temoa-refactor-pyomo-model-construction` directory to
+`temoa-v4`. The two repositories must have this sibling layout:
+
+```text
+temoa-upstream/
+├── temoa_geospace/
+└── temoa-v4/
+```
+
+Cloning the same branch directly into the expected sibling directory is
+equivalent:
+
+```bash
+git clone --branch refactor/pyomo-model-construction --single-branch \
+    https://github.com/andrew-vigars/temoa.git ../temoa-v4
+```
+
+From the Geospatial-CANOE repository root, install Geospatial-CANOE and its
+remaining dependencies first, then install local TEMOA last:
+
+```bash
+python -m pip install -e ".[renewables,era5,cloud,dev]"
+python -m pip install --no-deps -e "../temoa-v4"
+```
+
+Choose the same extras required by the intended workflow in the first command;
+`-e .` is sufficient for the core workflow. The order is significant because
+the second command replaces the pinned Git TEMOA installation in the active
+virtual environment with the editable sibling checkout. Confirm the active
+source with:
+
+```bash
+python -c "import temoa; print(temoa.__file__)"
+```
+
+The printed path should be under the sibling `temoa-v4` directory. Changes to a
+Git checkout are then visible immediately without reinstalling; a ZIP-based
+copy can be replaced with a freshly downloaded branch snapshot when required.
+Repeat the local TEMOA command after rebuilding the environment or reinstalling
+Geospatial-CANOE, because reinstalling the root project may restore its declared
+TEMOA dependency. This override is temporary; `pyproject.toml` retains a
+portable Git revision until the patched TEMOA version is available from the
+upstream installation channel.
 
 Mypy is the canonical static type checker. Its project policy is stored in
 `pyproject.toml` and covers the importable package plus the compatibility CLI
@@ -275,7 +628,7 @@ Use this option if you need to reproduce the exact package versions captured in 
 Use the lock file as a constraints file while installing from `pyproject.toml`:
 
 ```bash
-python -m pip install -c requirements-lock.txt -e ".[dev]"
+python -m pip install -c requirements-lock.txt -e ".[renewables,era5,cloud,dev]"
 ```
 
 Verify the installation with:
@@ -284,15 +637,17 @@ Verify the installation with:
 python -c "import geocanoe; print(geocanoe.__version__)"
 ```
 
-In general, use `-e .` for the complete research environment and
-`-e ".[dev]"` for contributor, testing, or notebook work. Add
-`-c requirements-lock.txt` when reproducing the currently pinned environment.
+In general, use `-e .` for the core environment,
+`-e ".[renewables,era5,cloud]"` for the full national research workflow, and
+`-e ".[renewables,era5,cloud,dev]"` for full contributor, testing, and notebook
+work. Add `-c requirements-lock.txt` when reproducing the currently pinned
+environment.
 
-When a direct dependency changes, update the appropriate root or TEMOA
-requirement fragment, regenerate `requirements-lock.txt`, install with the lock
-file as a constraint, and run `python -m pip check`. The release tag should be
-created only after the package version, importable `geocanoe.__version__`, lock
-file, lint checks, and agreed test suite are consistent.
+When a direct dependency or TEMOA revision changes, update `pyproject.toml`,
+regenerate `requirements-lock.txt`, install with the lock file as a constraint,
+and run `python -m pip check`. The release tag should be created only after the
+package version, importable `geocanoe.__version__`, lock file, lint checks, and
+agreed test suite are consistent.
 
 ## Configuration
 
@@ -303,8 +658,9 @@ Geospatial preprocessing stages use a shared TOML build profile loaded through `
 - centroid retention and coordinate precision;
 - rook-adjacency settings;
 - road classes, processed road networks, and output CRS;
-- weak and/or strong road-connectivity methods;
-- the road layer, road-connectivity method, and basemap used during schema construction;
+- strong road connectivity and optional diagnostic plots;
+- the road layer used during schema construction; basemaps are selected by
+  configured grid type and resolution;
 - the Silver evidence rule used to enable geological CO2 injection and whether
   a numerical storage-capacity bound is requested;
 - point-assignment boundary and snapping tolerances.
@@ -342,14 +698,80 @@ Geological storage is configured in each build profile with:
 ```toml
 [storage]
 eligibility = "all_mapped"  # all_mapped, quantitative, or qualitative
-use_capacity_bound = false
+
+[storage.quantitative]
+sources = ["NATCARB", "BC_STORAGE_ATLAS"]
+capacity_mapping = "unlimited"  # unlimited, equal_weighted, or shared
+
+[storage.qualitative]
+sources = ["ATLANTIC_COS"]
+
+[storage.all_mapped]
+sources = ["NATCARB", "BC_STORAGE_ATLAS", "ATLANTIC_COS"]
 ```
 
-The eligibility setting controls which Silver `regional_storage_evidence`
-regions receive `CO2_INJECT`. Numerical capacity bounds remain disabled because
-the current Silver product does not contain defensibly allocated regional
-storage quantities; setting `use_capacity_bound = true` fails validation rather
-than treating evidence coverage as physical capacity.
+The eligibility setting filters the Silver storage footprints and preview and
+controls which `regional_storage_evidence` regions receive `CO2_INJECT`.
+`quantitative` requires a finite positive `storage_p50_tonnes` assessment at
+feature or storage-unit scope; source membership alone does not qualify.
+`qualitative` selects Atlantic chance-of-success evidence, and `all_mapped`
+retains all mapped sources. Rebuild Silver after changing eligibility; Gold
+also checks `has_p50_capacity` directly for quantitative profiles when reading
+older Silver products.
+
+Quantitative profiles support three capacity options:
+
+- `unlimited`: P50 controls eligibility, with no numerical storage cap.
+- `equal_weighted`: split each assessment's P50 equally across its distinct
+  intersecting model cells, then sum the shares in each cell. Component polygons
+  of one BC aquifer share one budget rather than repeating it.
+- `shared`: sum each mapped assessment's P50 once into one system-wide budget
+  shared by all eligible injection cells. This is a pooled scenario assumption,
+  not separate aquifer budgets or a simulation of reservoir connectivity.
+
+Both capped options require quantitative eligibility and the rebuilt Silver
+`storage_capacity_mapping` table. They use the full P50 of assessments that
+intersect the study area, including partial intersections, and assume that
+distinct assessments represent additive resources. They do not resolve
+potential geological overlap between assessments. The caps constrain total
+injection over the current single model period by dividing tonnes by the period
+duration when encoding annual activity limits. They are not injectivity limits.
+Legacy `use_capacity_bound = false` remains unlimited when no mapping is given;
+`true` defaults to equal weighting. An explicit `capacity_mapping` selects the
+mode; remove the legacy switch in new profiles. The parent `eligibility` selects
+which subtable is active. Other mode subtables can remain in the file for easy
+switching. Flat legacy options remain supported, but defining the same option
+in both the parent and its active subtable is rejected.
+
+Source selection is independent of capacity mapping:
+
+```toml
+[storage]
+eligibility = "quantitative"
+
+[storage.quantitative]
+sources = ["NATCARB", "BC_STORAGE_ATLAS"]
+capacity_mapping = "equal_weighted"
+```
+
+| Source | Assessment representation | Equal weighting | Shared capacity |
+| --- | --- | --- | --- |
+| `NATCARB` | Feature-level P50: saline and coal resource cells, plus oil/gas resource features with valid P50 | Split each feature's total across its intersecting model cells; sum contributions within each model cell | Add each mapped feature assessment once to the global pool |
+| `BC_STORAGE_ATLAS` | Unit-level P50 for aquifers, possibly represented by multiple polygons; pools without P50 are excluded | Split the aquifer's total across all distinct intersecting model cells, counting component polygons once | Add each mapped aquifer assessment once to the global pool |
+| `ATLANTIC_COS` | Qualitative chance-of-success footprints, without P50 | Unavailable | Unavailable |
+
+Thus a NATCARB feature entirely inside one 25 km cell contributes its full P50
+to that cell. If it intersects two cells, equal weighting contributes half to
+each, regardless of overlap area. A BC aquifer intersecting ten cells contributes
+one tenth to each. These are equal-share assumptions rather than area-weighted
+aggregation. `NATCARB` selects all of its valid-P50 feature layers, not only saline.
+
+Omitting `sources` defaults to NATCARB and BC for quantitative, Atlantic for
+qualitative, and all three for all_mapped. Unknown, duplicate, empty or
+eligibility-incompatible source selections fail validation. Source selection
+filters footprints, previews and capacity budgets before spatial mapping.
+Rebuild Silver after changing sources or eligibility; Gold verifies the stored
+selection to prevent accidental reuse of a differently filtered product.
 
 Global non-spatial model defaults are configured once in
 `registry/model.toml`, rather than repeated across geospatial build profiles:
@@ -365,10 +787,13 @@ default_loan_rate = 0.03
 
 [emissions]
 projection_method = "constant"
+policy = "none"
+price_per_tonne = 0
 
 [storage]
-requirement = "minimum_cumulative_activity"
-minimum_cumulative_activity = 7_500_000_000
+requirement = "none"
+minimum_cumulative_activity = 0
+point_source_fraction = 0
 
 [pipeline_costs]
 impedance_scope = "none"
@@ -405,8 +830,8 @@ with every directed ``Ri-Rj`` edge without changing the graph's physical
 ``distance_km``. The supported ``[pipeline_costs].impedance_scope`` values are:
 
 - ``none``: use physical distance for all pipeline costs;
-- ``etl_capex_only``: use weighted distance only for pipeline CAPEX tables
-  (``CostInvest`` and/or ``ETLSegment``); and
+- ``eos_capex_only``: use weighted distance only for pipeline EOS CAPEX tables
+  (``cost_invest`` and/or EOS ``cost_invest_eos``); and
 - ``all_km_dependent``: use weighted distance for pipeline CAPEX tables, fixed
   OPEX, and variable OPEX.
 
@@ -415,13 +840,47 @@ contains:
 
 ```toml
 [pipeline_costs]
-impedance_scope = "etl_capex_only"
+impedance_scope = "eos_capex_only"
 ```
 
 When weighting is enabled, schema construction requires exact one-to-one edge
 coverage from the matching Silver artifact under
 ``data_files/processed/pipeline_impedance/<build-id>/edges/``. Truck and
 electricity-transmission costs always retain physical distance.
+
+Disable electricity transmission for a scenario with:
+
+```toml
+[transport_modes]
+transmission_enabled = false
+```
+
+This omits transmission technologies, exchange processes, and costs from Gold;
+local electricity supply remains available. The default is `false`, including for
+older configuration files. Enable it explicitly with `transmission_enabled = true`
+for exploratory scenarios; transmission costs remain unvalidated. Silver evidence
+is reusable across both settings.
+
+After building Bronze, run `geocanoe-configure` to open the unified interface for
+Silver construction, Gold scenarios, and TEMOA run configuration. Use `--tab gold`
+or `--tab temoa` to select a module directly.
+
+Pipeline capacity ceilings can be increased independently by technology by
+tiling the complete H2-derived EOS capacity-cost curve end-to-end. The default
+count of one preserves the original curve. A scenario can override only the
+technologies under study; unspecified technologies retain their global counts:
+
+```toml
+[pipeline_costs.eos_stack_counts]
+CO2_PIPE = 3
+```
+
+For a count of three, the second and third copies are offset by one and two
+times the original curve's terminal capacity and cumulative cost. This produces
+one continuous EOS curve with three times the capacity ceiling. It does not add
+an integer pipeline-count variable: solved capacity divided by the original
+terminal capacity is a post-processed pipeline-equivalent count. Each repeated
+segment continues to use TEMOA's existing EOS binary selection.
 
 The two time boundaries define exactly one optimization period, `[2025, 2050)`,
 with a 25-year duration. Temoa optimizes one representative year and assumes its
@@ -438,13 +897,107 @@ The only currently supported emissions projection is `constant`; any other
 value fails configuration validation. It encodes the observed annual baseline
 as representative-year availability without multiplying it by period length.
 
-`requirement = "minimum_cumulative_activity"` treats
+For a carbon-policy or net-zero study, explicitly choose a positive carbon
+storage target OR a positive atmospheric emissions price in the scenario.
+The global defaults select neither: a run with neither is an unpriced baseline,
+not a net-zero policy. There is no default storage percentage or carbon price.
+Choose values for the research question and modeled system. High carbon prices
+or storage targets near 100% can result in long model solve times.
+
+For example, the current comparison arbitrarily selects a 75% point-source
+storage target; this is a run-specific choice, not a default or recommendation:
+
+```toml
+[storage]
+requirement = "minimum_point_source_fraction"
+point_source_fraction = 0.75  # Arbitrary value selected for this comparison.
+minimum_cumulative_activity = 0
+```
+
+Gold resolves this share against the actual annual regional CO2 baseline after
+study-area filtering and graph snapping, using the same included point-source
+emissions as `CO2_CAP` availability. The annual injection minimum is the share
+times that baseline; the cumulative target also multiplies by period duration.
+Both the denominator and resolved target are recorded in the Gold manifest.
+Excluded facilities and future DAC supply are not included. This avoids
+overcommitting the point-source supply through a fixed tonnage chosen for a
+different model, but network, fuel-production, and geological constraints can
+still limit feasibility. Fractions must be greater than zero and at most one;
+100% may leave insufficient carbon for fuel production. The current
+`net_zero.toml` run selects 75%; choose a target or price for each new study.
+Its historical filename does not imply full net zero.
+
+For explicit absolute targets, `requirement = "minimum_cumulative_activity"` treats
 `minimum_cumulative_activity` as a system-wide storage target over the complete
 model period. Because Temoa's `LimitActivity` is annual, Gold divides that target
 by the period length before encoding the `CO2_INJECT` lower bound. For example,
 7.5 billion tonnes over 25 years is encoded as 300 million tonnes/year. The
 configured target must be positive. With `requirement = "none"`, it must remain
 zero and geological storage is available but optional.
+
+The alternative `emissions_price` policy chooses storage in response to an
+atmospheric emissions price using only the installed Temoa v4 schema. Create
+a local, ignored scenario overlay with:
+
+```toml
+[emissions]
+policy = "emissions_price"
+price_per_tonne = 100
+fallback_gasoline_emission_factor = 0
+
+[storage]
+requirement = "none"
+minimum_cumulative_activity = 0
+point_source_fraction = 0
+```
+
+The price is illustrative and must use the same currency basis as the other
+Gold costs, per tonne of emissions. Temoa applies period duration and financial
+discounting; Gold does not multiply the price by 25. `policy = "none"` preserves
+the original model and requires a zero price and zero fallback factor. A zero
+price with `emissions_price` keeps carbon accounting active for a comparison run.
+The existing minimum-storage target remains separately configurable and can be
+combined with a price, although pure price-driven runs should disable that floor.
+Geological storage capacity upper bounds still apply in either policy mode.
+
+Gold adds a bookkeeping `CO2_BASELINE` process whose annual output equals the
+mapped facility baseline, fixed by `limit_capacity` and
+`limit_annual_capacity_factor`. `CO2_CAP` draws from this conserved `co2_raw`
+commodity, and `CO2_RELEASE` provides an explicit atmospheric release route for
+raw or captured CO2. `emission_activity` and `cost_emission` charge releases;
+`CO2_INJECT` receives no storage payment or negative emissions coefficient.
+Existing capture and injection efficiencies must be one in this first version.
+CO2 transport losses, if introduced through efficiency, are also charged.
+
+All facility carbon entering fuel production is assumed eventually released
+within the horizon, including conversion losses, and is charged once at the
+CO2-consuming production process. This avoids crediting temporary utilization
+as permanent storage and avoids charging that same carbon again at combustion.
+The current Silver baseline is in CO2e and retains the existing model's CO2e-to-
+physical-CO2 proxy; gas-specific capture fractions are not introduced here.
+Upstream fuel and electricity emissions are outside this initial boundary.
+
+`GSL_BACKUP` supplies gasoline demand directly from `ethos` when synthetic fuel
+is not selected. Its combustion emissions remain
+unpriced with `fallback_gasoline_emission_factor = 0`, as deliberately chosen
+for the first scenario. A later scenario may specify a combustion factor in
+tonnes CO2 per tonne gasoline to charge this route separately. An unpriced
+fallback can be preferred when facility carbon is more valuable for storage.
+This is a facility-abatement scenario, not a full-system net-zero claim.
+
+Exports include `CO2AccountingSummary` with annual facility baseline, capture,
+storage and atmospheric emissions, plus `GasolineSupplySummary` separating
+synthetic delivery through `gsl` and direct conventional backup delivery.
+Capture is an intermediate carbon metric. Across the system, annual baseline equals stored carbon plus
+facility atmospheric emissions; regional balances additionally involve imports
+and exports. Multiply annual physical totals by period years only for cumulative
+reporting. Native `output_emission` and `output_cost` retain the solver's emissions
+and cost results. A net-emissions-cap policy is not yet implemented in GeoCANOE;
+Temoa v4's `limit_emission` table provides the future extension point.
+
+See [emissions accounting and CANOE alignment](docs/emissions-accounting.md)
+for the provincial-sector source comparison, confirmed schema conventions,
+intentional boundary differences and remaining database-level verification.
 
 Gasoline demand follows the same representative-year convention. Silver maps
 population-centre proxy coordinates onto every configured basemap, aggregates
@@ -552,7 +1105,7 @@ data_files/processed/nhn/preview/*.png
 
 ### Raw acquisition
 
-The preferred entry point coordinates all eight registered Bronze stages:
+The preferred entry point coordinates all seventeen registered Bronze stages:
 
 ```bash
 geocanoe-build-bronze
@@ -571,7 +1124,22 @@ python -m geocanoe.acquisition.nrn
 python -m geocanoe.acquisition.nhn
 python -m geocanoe.acquisition.emissions
 python -m geocanoe.acquisition.co2_storage
+python -m geocanoe.acquisition.land_cover
+python -m geocanoe.acquisition.protected_areas
+python -m geocanoe.acquisition.wind_turbines
+python -m geocanoe.acquisition.solar_facilities
+python -m geocanoe.acquisition.era5_renewables
+python -m geocanoe.acquisition.atb
+python -m geocanoe.acquisition.economics
+python -m geocanoe.acquisition.fuel_supply
+python -m geocanoe.acquisition.gem_pipelines
 ```
+
+`gem_pipelines` verifies the tracked October 2026 source package in place; it
+does not scrape or download GEM. `fuel_supply` imports a complete EIA response
+through the configured CANOE_CLOUD source. See the
+[ROW integration](docs/existing-ng-row-integration.md) and
+[fuel-price workflow](docs/canoe_fuel_silver.md) for source and cache requirements.
 
 Primary outputs:
 
@@ -593,6 +1161,13 @@ data_files/raw/nhn/nhn_wms_capabilities.xml
 data_files/raw/nhn/nhn_acquisition_manifest.json
 data_files/raw/emissions/co2_large_facilities_2024/
 data_files/raw/canco2_storage/
+data_files/raw/land_cover/
+data_files/raw/protected_areas/
+data_files/raw/wind_turbines/
+data_files/raw/solar_facilities/
+data_files/raw/era5/
+data_files/raw/atb/
+data_files/raw/economics/
 ```
 
 `registry/geospatial_sources.yaml` schema v2 inventories these sources by
@@ -688,7 +1263,7 @@ technology-siting exclusion layer.
 
 ### Silver preprocessing stages
 
-The current Silver workflow includes seventeen stages in canonical dependency
+The current Silver workflow includes eighteen stages in canonical dependency
 order:
 
 1. legacy site province mapping for the existing LCOE/electricity workflow;
@@ -707,14 +1282,16 @@ order:
 14. regional adjacency construction;
 15. aggregation of polygon evidence onto graph-edge cost multipliers;
 16. processed road-network construction;
-17. road-connectivity mapping.
+17. road-connectivity mapping; and
+18. renewable weather, land eligibility, resource assignment, profiles,
+    capacity limits, costs, contracts, and previews.
 
 These stages are implemented under `src/geocanoe/` and orchestrated by `geocanoe.execution.silver`.
 
 Important silver outputs include:
 
 ```text
-data_files/processed/legacy_inputs/
+data_files/old_files/legacy_inputs/
 data_files/processed/emissions/
 data_files/processed/costs/
 data_files/processed/basemaps/
@@ -725,6 +1302,7 @@ data_files/processed/graph/
 data_files/processed/nrn/
 data_files/processed/road_connectivity/
 data_files/processed/gasoline_demand/<build-id>/
+data_files/processed/renewables/<profile>/<resolution>/<run-id>/
 ```
 
 The gasoline stages support all ten provinces and three territories. Configure
@@ -846,34 +1424,117 @@ validates the encoded database; and writes:
 
 ```text
 data_files/processed/schema/
-    gold_<build-id>_<scenario-id>_<fingerprint>.sqlite
-    gold_<build-id>_<scenario-id>_<fingerprint>.manifest.json
+    gold_<build-id>_<scenario-id>_<fingerprint>_<barcode>.sqlite
+    gold_<build-id>_<scenario-id>_<fingerprint>_<barcode>.manifest.json
 ```
 
 For example:
 
 ```text
-gold_onqc_baseline_a1b2c3d4.sqlite
-gold_onqc_baseline_a1b2c3d4.manifest.json
+gold_onqc_baseline_a1b2c3d4_c02c0de5.sqlite
+gold_onqc_baseline_a1b2c3d4_c02c0de5.manifest.json
 ```
 
 The eight-character fingerprint is deterministic and incorporates the complete
-normalized build profile, the selected basemap, and the effective merged model
-configuration. It prevents materially different builds from overwriting one
-another without making filenames excessively long. The adjacent manifest stores
-the full resolved paths and values needed to interpret or reproduce the artifact.
+normalized build profile, the selected basemap, the effective merged model
+configuration, and a digest of the GeoCANOE schema-builder and installed Temoa
+backend source. A builder or backend change therefore produces a different Gold
+filename even when the scenario and Silver configuration are unchanged. The
+adjacent manifest stores the full implementation digest, resolved paths, and
+values needed to interpret or reproduce the artifact. The final eight-character
+barcode is unique to each build invocation, so an otherwise identical rebuild is
+written beside earlier schemas instead of overwriting them.
 
 The current generalized pipeline assumption applies the processed
 hydrogen-pipeline capacity and cost representation to all pipeline technologies
 until commodity-specific pipeline cost layers are available. A scenario may
 apply the matching Silver edge-impedance multiplier to CAPEX only or to every
 kilometre-dependent pipeline cost table; physical graph distances remain
-unchanged. ``CostInvest`` and ``ETLSegment`` are commonly used as alternative
-CAPEX representations, but they may coexist when they encode different
-investment components. The current generated pipeline layer uses
-``ETLSegment`` for its piecewise economies-of-scale CAPEX curve.
+unchanged. TEMOA v4's ``cost_invest`` and EOS ``cost_invest_eos`` tables
+may coexist when they encode different investment components. The current
+generated pipeline layer uses ``cost_invest_eos`` for its piecewise
+economies-of-scale CAPEX curve.
+
+### Existing natural-gas ROW and controlled H2 costs
+
+The sample build profile enables GEM pipeline evidence. Bronze verifies the
+tracked source package; Silver catalogs eligible source parts and flags existing
+graph corridors where the same continuous part occupies both cells and crosses
+their shared boundary. It adds no transport edges or existing capacity.
+
+H2 engineering assumptions live in
+`data_files/models/cost_models/transport/h2_pipeline.toml`. Its prepared CSVs are
+tracked controlled inputs. After changing assumptions, explicitly prepare a new
+dataset before running Silver:
+
+```powershell
+python -m geocanoe.costs.pipelines.h2.engineering --prepare-model
+```
+
+Silver verifies the fixed observations and fits greenfield and no-ROW cost curves
+independently. Excel remains a pinned numerical reference and is not needed for
+the default build. Gold validates evidence and cost-bundle checksums.
+
+The committed Gold defaults select `row_cost_model = "no_row_curve"` and
+`row_penalty_policy = "retain"`. Component-derived savings vary with diameter;
+the separate `multiplier` mode never stacks its discount with that curve.
+`override` removes spatial penalties from eligible ROW CAPEX only, preserving
+the selected OPEX policy. A profile with ROW disabled requires a scenario with
+`row_cost_model = "none"`.
+
+See [ROW integration](docs/existing-ng-row-integration.md) for filters, evidence,
+scenario overlays and UI controls, and the
+[engineering model](docs/h2-pipeline-engineering-model.md) for equations,
+workbook parity and remaining assumptions. Evidence does not establish usable
+land rights or physical pipe reuse.
+
+Conventional gasoline supply and synthetic share constraints are documented in
+the [fuel-price workflow](docs/canoe_fuel_silver.md) and
+[gasoline scenario guide](docs/synthetic-gasoline-share.md). Renewable runs use
+dated directories, reuse existing source identities and expose completion
+history; see [renewable outputs](docs/renewables_silver.md).
 
 ### Single-scenario execution
+
+Scenarios can exclude individual transport technologies while retaining other
+commodities and modes. For example, add this to a scenario's existing transport
+settings to require local hydrogen supply at methanol and gasoline synthesis nodes:
+
+```toml
+[transport_modes]
+disabled_technologies = ["H2_PIPE", "H2_TRUCK"]
+```
+
+The list replaces the global default list and applies in addition to the road
+and pipeline master switches. Names must match `registry/transport_techs.csv`;
+unknown names fail schema construction. This enforces supply within the same
+model node, without combining plant technologies or costs. Rebuild the Gold
+schema to apply the setting; existing databases and active solves are unaffected.
+
+Generate the first TEMOA v4 run configuration after installing GeoCANOE:
+
+```bash
+geocanoe-init-temoa-config
+```
+
+The command reads the canonical `tutorial_assets/config_sample.toml` resource
+from the active TEMOA package (including the editable sibling checkout) and
+writes the adapted starter file to `config/temoav4/config_sample.toml`
+automatically. GeoCANOE does not maintain a second copy of TEMOA's complete
+configuration template and no changes to the TEMOA source checkout are
+required. The generated config enables EOS, selects Gurobi, applies a 1% MIP
+optimality gap (`MIPGap = 0.01`) over TEMOA's otherwise unchanged solver
+defaults, and disables dual output for the mixed-integer EOS model.
+`geocanoe-run` replaces its placeholder database paths with the selected
+isolated working database before solving.
+
+The generated file is intentionally ignored by Git. Regenerate it after
+updating or switching the active TEMOA checkout, or replace an existing
+generated copy, with:
+
+```bash
+geocanoe-init-temoa-config --force
+```
 
 Run CANOE/TEMOA from an encoded SQLite database:
 
@@ -897,12 +1558,32 @@ output_files/<timestamped_run>/
     solved_*.sqlite
     manifest.json
     effective_*.toml
+    configs/
+        build.toml, model.toml, schema.toml, temoav4.toml, batch.toml
+        index.json
+    *_interactive_folium.html
+    map_generation.log
     logs and provenance records
     excel_outputs/
         output_tables.xlsx
 ```
 
 ### Batch execution
+
+Successful runs automatically generate an interactive map from the archived
+solved database. Pass `--no-map` to the single-run command to skip this step.
+Map failures are recorded separately in the run manifest and log and do not
+change a successful solver result.
+
+The `configs/` folder preserves the original build profile, model defaults,
+schema scenario, solver configuration, and batch selection when available.
+`index.json` records source paths, SHA-256 hashes, and whether each source came
+from a schema-build snapshot or was copied at run time. New Gold manifests
+embed build-time TOML snapshots; older schemas retain their resolved settings
+and explicitly label copies of current source files. Missing sources are listed
+as unavailable. The effective solver config remains alongside the archived
+databases. Rerunning a solve uses the archived input database; rebuilding Silver
+or Gold still requires the original datasets and matching software.
 
 Run an ordered set of solver configurations:
 
@@ -975,7 +1656,12 @@ python -m geocanoe.analysis.exports
 
 The exporter writes each selected table to a separate worksheet in a single
 Excel workbook, adds a `CO2StorageSummary` worksheet when solved `CO2_INJECT`
-flows are present, and validates worksheet dimensions against Excel limits.
+flows are present, and validates worksheet dimensions against Excel limits. If
+`OutputNetCapacity` and `cost_invest_eos` are available, it also writes a
+`PipelineCapacitySummary` worksheet. That derived table reports installed
+capacity, the original one-curve EoS capacity, and their ratio as a fractional
+`eos_pipeline_count` (for example, `2.7`). Reverse transport orientations are
+canonicalized before capacity is counted.
 
 ### Interactive mapping
 
@@ -995,7 +1681,16 @@ The mapping workflow infers the associated geospatial products from the selected
 solved database, decodes transport pseudo-regions back to graph edges, separates
 parallel active transport corridors for visualization, and exports an interactive
 Leaflet/Folium HTML map with layer controls, tooltips, and popups. Solved
-`CO2_INJECT` output appears as a purple `CO2 storage` node layer.
+`CO2_INJECT` output appears as a purple `CO2 storage` node layer. Pipeline
+tooltips and popups include the same fractional EoS pipeline count when the
+solved net-capacity and EoS curve tables are present.
+
+New maps also include a region-selection panel with individual clicks, exact-ID
+search, and rectangle/polygon tools. Open the map with
+`python -m geocanoe.analysis.selections --db "output_files/RUN/model.sqlite"`
+to save named selections under that run's `region_selections/` folder. Reuse them
+for scoped Excel exports or read-only SQL queries; see
+[region-selection instructions](docs/region_selections.md).
 
 ## Canonical execution order
 
@@ -1007,13 +1702,16 @@ raw acquisition
     ├── NRN
     ├── NHN
     ├── emissions
-    └── CanCO₂ storage evidence
+    ├── CanCO₂ storage evidence
+    ├── land cover, protected areas, and existing renewable facilities
+    ├── ERA5 renewable weather and ATB technology data
+    └── economics source snapshots
         │
         ▼
 silver preprocessing
     ├── legacy inputs
     ├── emissions
-    ├── H2 pipeline capacity-cost processing
+    ├── verified prepared H2 greenfield/no-ROW cost observations
     ├── H2 pipeline cost models
     ├── basemaps
     ├── gasoline proxy allocation and basemap mapping
@@ -1021,8 +1719,10 @@ silver preprocessing
     ├── pipeline edge impedance
     ├── hydrography and CO₂ storage evidence
     ├── adjacency
+    ├── existing NG pipeline catalog and shared-boundary ROW evidence
     ├── roads
-    └── road connectivity
+    ├── road connectivity
+    └── renewable land eligibility, resource assignment, profiles, and bounds
         │
         ▼
 schema encoding
@@ -1063,12 +1763,14 @@ data_files/processed/co2_storage/
 data_files/processed/graph/
 data_files/processed/nhn/
 data_files/processed/pipeline_impedance/
+data_files/processed/existing_ng_row/
 data_files/processed/nrn/
 data_files/processed/road_connectivity/
 data_files/processed/gasoline_demand/
-data_files/processed/legacy_inputs/
+data_files/old_files/legacy_inputs/
 data_files/processed/emissions/
 data_files/processed/costs/
+data_files/processed/renewables/
 data_files/processed/schema/
 ```
 
@@ -1083,13 +1785,27 @@ The current transport infrastructure formulation uses piecewise capacity-cost se
 ## Current limitations
 
 - centroid retention and rook adjacency are the primary implemented basemap and neighbourhood methods;
-- rail, marine, and existing natural-gas infrastructure are not yet encoded as dedicated transport layers;
+- rail and marine transport are not implemented; existing natural-gas routes
+  supply ROW evidence, not reusable pipe capacity or legal land rights;
 - pipeline routing follows candidate graph corridors with configurable
   Aboriginal Lands, population-density, and hydrography cost impedance rather
   than least-cost pathfinding over a continuous routing surface;
 - the current generalized pipeline cost layer is based on hydrogen-pipeline data;
-- the schema workflow remains tied to the current CANOE/TEMOA database structure;
-- multi-period scenario logic and uncertainty analysis are still under development;
+- national renewable profiles currently represent one configured ERA5 weather
+  year rather than a long-term climatology or multi-weather-year ensemble;
+- renewable capacity estimates use scenario-level deployment-density and land-
+  eligibility assumptions rather than parcel-scale siting or transmission
+  interconnection studies;
+- resource-assigned wind fixes each region's T1-T4 design mixture before the
+  solve, while selectable designs share an aggregate regional wind bound;
+- current economic normalization covers adopted workflows, but inherited and
+  unlabeled legacy costs still require source-by-source reconciliation;
+- geological storage includes mapped P50 capacity bounds but not injection-rate,
+  pressure, plume-migration, or offshore-storage constraints;
+- the schema workflow targets the installed TEMOA v4 database contract and is
+  not intended to remain backward compatible with legacy TEMOA schemas;
+- multi-period scenario logic, uncertainty analysis, and multi-weather-year
+  sensitivity analysis are still under development;
 - batch resume/retry settings are present in configuration but full persistent resume semantics are not yet implemented.
 
 ## Planned development
@@ -1097,17 +1813,30 @@ The current transport infrastructure formulation uses piecewise capacity-cost se
 Priority extensions include:
 
 - commodity-specific CO₂, hydrogen, fuel, and natural-gas pipeline cost models;
-- geological CO₂ capacity and injectivity storage representation, DAC, BECCS, and additional carbon-management pathways;
-- rail, marine, reused natural-gas corridors, and expanded electricity transmission;
+- geological CO₂ injectivity and rate constraints, offshore storage, DAC,
+  BECCS, and additional carbon-management pathways;
+- rail and marine transport, physical reuse of existing gas pipelines, and
+  validated electricity-transmission costs;
 - e-diesel, e-SAF, and e-methanol pathways;
-- multi-period optimization and improved temporal representation;
+- multi-period optimization, representative time slices, and multi-year weather
+  sensitivity;
 - terrain- and infrastructure-aware routing;
 - multi-objective and modelling-to-generate-alternatives analysis;
 - network robustness, hub persistence, and near-optimal corridor analysis;
-- stronger automated input, balance, and schema-integrity tests.
+- stronger automated input, balance, schema-integrity, and end-to-end release
+  tests;
+- continued decision records for structural sensitivities and consequential
+  model-design choices.
 
 ## Status
 
-The preprocessing, schema-building, execution, export, diagnostics, and interactive mapping pipeline is partially operational for the current road, truck, pipeline, electricity-transmission, and geological-storage preprocessing representation. Truck cost representation is still required as well as CO2 and end-fuel pipeline representation. The major scripts-to-package refactor is complete, although the codebase remains active research software and should not yet be treated as a stable public API.
+The `v0.8.0` release candidate provides an operational end-to-end research
+workflow on TEMOA v4: Bronze acquisition, Silver preprocessing, Gold database
+construction, single and batch solves, diagnostics, exports, and interactive
+mapping. It covers the current road, truck, pipeline, electricity-transmission,
+renewable-generation, carbon-accounting, and geological-storage representations.
+The workflow is suitable for documented research runs and structural
+sensitivity analysis, but it remains active research software and should not be
+treated as a stable public API.
 
 For the workflow overview, see [`scripts/model_workflow.md`](scripts/model_workflow.md).

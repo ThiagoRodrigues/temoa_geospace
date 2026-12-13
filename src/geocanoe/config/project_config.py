@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import math
 import re
 import tomllib
 
@@ -43,6 +44,9 @@ ALL_PROVINCE_CODES = (
 
 SUPPORTED_KEEP_METHODS = {
     "centroid",
+    # Legacy compatibility only. New profiles should use centroid retention;
+    # intersects can create substantially larger regional grids.
+    "intersects",
 }
 
 SUPPORTED_ADJACENCY_METHODS = {
@@ -56,6 +60,8 @@ SUPPORTED_ROAD_NETWORKS = {
 }
 
 SUPPORTED_ROAD_CONNECTIVITY_METHODS = {
+    # Legacy analytical option. New profiles should use strong connectivity
+    # until routed road-network preprocessing replaces both heuristics.
     "weak",
     "strong",
 }
@@ -297,11 +303,11 @@ class SchemaConfig:
         Road-connectivity method used when selecting road-enabled graph edges for
         schema construction.
     interactive_basemap_selection : bool
-        Whether the schema-building workflow prompts the user to select a basemap
-        interactively at runtime.
+        Legacy diagnostics option controlling whether basemap selection prompts
+        at runtime. Omitted settings default to automatic resolution matching.
     basemap_stem : str | None
-        Explicit basemap filename stem used when interactive selection is disabled,
-        or ``None`` when selection is performed interactively.
+        Legacy explicit basemap filename stem retained for compatibility with
+        older profiles, or ``None`` for automatic resolution matching.
     boundary_buffer_km : float
         Buffer distance, in kilometres, applied to the study-area boundary during
         point-assignment preprocessing.
@@ -330,15 +336,24 @@ class StorageConfig:
     eligibility : str
         Silver evidence rule used to make ``CO2_INJECT`` available. Supported
         modes are ``"all_mapped"``, ``"quantitative"``, and
-        ``"qualitative"``.
+        ``"qualitative"``. Quantitative eligibility requires a finite positive
+        P50 assessment, resolved at feature or storage-unit scope.
     use_capacity_bound : bool
-        Whether schema construction should apply a numerical geological-storage
-        capacity bound. Current Silver products do not contain an allocated
-        regional capacity quantity, so committed profiles keep this disabled.
+        Resolved switch for a numerical P50 storage bound. Legacy profiles with
+        this switch true default to equal weighting.
+    capacity_mapping : str
+        ``unlimited`` leaves injection uncapped, ``equal_weighted`` splits each
+        assessment equally across intersecting cells, and ``shared`` pools
+        unique assessment totals into one system-wide budget.
+    sources : tuple[str, ...]
+        Source datasets included before P50 eligibility and spatial mapping.
+        Defaults to the sources compatible with the selected eligibility.
     """
 
     eligibility: str
     use_capacity_bound: bool
+    capacity_mapping: str = "unlimited"
+    sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -364,7 +379,12 @@ class HydrographyConfig:
 
 @dataclass(frozen=True)
 class PipelineImpedanceConfig:
-    """Selection of a versioned spatial-penalty profile for pipelines."""
+    """Select Silver spatial-penalty evidence and its assumption profile.
+
+    These settings govern construction of edge multipliers from registered
+    geographic evidence. Gold separately chooses which pipeline cost tables
+    consume the multipliers; the physical graph distances remain unchanged.
+    """
 
     enabled: bool
     penalty_registry: str
@@ -391,6 +411,52 @@ class GasolineDemandConfig:
     sales_year: int
     gasoline_density_t_per_litre: float
     proxies: GasolineProxyConfig
+
+
+@dataclass(frozen=True)
+class ExistingNGROWConfig:
+    """Silver source filters for existing natural-gas corridor evidence.
+
+    ``snapshot_id`` identifies the pinned GEM source package. Status and route
+    accuracy tuples select eligible source parts; ``minimum_line_length_m``
+    excludes point-only or negligible cell intersections, in projected metres.
+    ``enabled`` controls evidence construction, not the Gold cost policy.
+    Existing profiles default to disabled and must opt in explicitly.
+    """
+
+    enabled: bool = False
+    snapshot_id: str = "2026-10-1fce928e32c1"
+    statuses: tuple[str, ...] = ("operating",)
+    route_accuracy: tuple[str, ...] = ("medium", "high", "veryhigh")
+    minimum_line_length_m: float = 1.0
+
+
+def load_existing_ng_row(raw: dict) -> ExistingNGROWConfig:
+    """Validate a build profile's optional ``existing_ng_row`` table.
+
+    Return ``ExistingNGROWConfig`` with defaults for omitted settings. The
+    current adapter accepts only the packaged snapshot, recognized status and
+    accuracy choices, and a finite positive line-length threshold in metres.
+    Invalid values raise ``ValueError``; this does not read the source files
+    or establish that compatible Silver evidence already exists.
+    """
+    defaults = ExistingNGROWConfig()
+    table = {"enabled": defaults.enabled, "snapshot_id": defaults.snapshot_id,
+             "statuses": list(defaults.statuses), "route_accuracy": list(defaults.route_accuracy),
+             "minimum_line_length_m": defaults.minimum_line_length_m, **raw}
+    snapshot = require_string(table, "snapshot_id", "existing_ng_row")
+    if snapshot != defaults.snapshot_id:
+        raise ValueError("existing_ng_row.snapshot_id must identify the packaged GEM snapshot")
+    if not math.isfinite(_require_positive_number(table, "minimum_line_length_m", "existing_ng_row")):
+        raise ValueError("existing_ng_row.minimum_line_length_m must be finite")
+    return ExistingNGROWConfig(
+        enabled=require_bool(table, "enabled", "existing_ng_row"), snapshot_id=snapshot,
+        statuses=_validate_choices(_require_string_list(table, "statuses", "existing_ng_row"),
+                                  {"operating", "construction", "proposed", "shelved", "cancelled", "retired", "mothballed"}, "existing_ng_row.statuses"),
+        route_accuracy=_validate_choices(_require_string_list(table, "route_accuracy", "existing_ng_row"),
+                                        {"low", "medium", "high", "veryhigh"}, "existing_ng_row.route_accuracy"),
+        minimum_line_length_m=_require_positive_number(table, "minimum_line_length_m", "existing_ng_row"),
+    )
 
 
 @dataclass(frozen=True)
@@ -439,6 +505,10 @@ class GeospatialBuildConfig:
     pipeline_impedance: PipelineImpedanceConfig
     gasoline_demand: GasolineDemandConfig
     source_path: Path
+    renewables_enabled: bool = False
+    renewables_config: str = "config/renewables/atlite.toml"
+    h2_pipeline_costs_config: str = "data_files/models/cost_models/transport/h2_pipeline.toml"
+    existing_ng_row: ExistingNGROWConfig = ExistingNGROWConfig()
 
 
 # =============================================================================
@@ -864,9 +934,8 @@ def load_geospatial_build_config(
     supported grid, adjacency, road-network, and connectivity options.
 
     Cross-section consistency is also enforced. The schema road-connectivity method
-    must be enabled by the road-connectivity configuration, non-interactive basemap
-    selection requires an explicit basemap stem, and the selected road-connectivity
-    layer must be included among the processed road networks.
+    must be enabled by the road-connectivity configuration, and the selected
+    road-connectivity layer must be included among the processed road networks.
 
     Parameters
     ----------
@@ -1140,6 +1209,16 @@ def load_geospatial_build_config(
     else:
         basemap_stem = None
 
+    interactive_basemap_selection = schema_raw.get(
+        "interactive_basemap_selection",
+        False,
+    )
+    if not isinstance(interactive_basemap_selection, bool):
+        raise ValueError(
+            "[schema].interactive_basemap_selection must be a boolean "
+            "when provided."
+        )
+
     schema = SchemaConfig(
         road_connection_method=_validate_choice(
             require_string(
@@ -1150,11 +1229,7 @@ def load_geospatial_build_config(
             SUPPORTED_ROAD_CONNECTIVITY_METHODS,
             "schema.road_connection_method",
         ),
-        interactive_basemap_selection=require_bool(
-            schema_raw,
-            "interactive_basemap_selection",
-            "schema",
-        ),
+        interactive_basemap_selection=interactive_basemap_selection,
         basemap_stem=basemap_stem,
         boundary_buffer_km=_require_positive_number(
             schema_raw,
@@ -1173,21 +1248,55 @@ def load_geospatial_build_config(
         ),
     )
 
+    storage_eligibility = _validate_choice(
+        require_string(storage_raw, "eligibility", "storage"),
+        SUPPORTED_STORAGE_ELIGIBILITY_MODES,
+        "storage.eligibility",
+    )
+    mode_raw = storage_raw.get(storage_eligibility, {})
+    if not isinstance(mode_raw, dict):
+        raise ValueError(f"storage.{storage_eligibility} must be a TOML table")
+    for key in ("sources", "capacity_mapping", "use_capacity_bound"):
+        if key in storage_raw and key in mode_raw:
+            raise ValueError(f"Define storage.{key} only once: parent or {storage_eligibility} subtable")
+    storage_options = {**storage_raw, **mode_raw}
+    legacy_capacity_bound = require_bool(
+        {"use_capacity_bound": storage_options.get("use_capacity_bound", False)},
+        "use_capacity_bound", "storage",
+    )
+    capacity_mapping = _validate_choice(
+        storage_options.get("capacity_mapping", "equal_weighted" if legacy_capacity_bound else "unlimited"),
+        {"unlimited", "equal_weighted", "shared"},
+        "storage.capacity_mapping",
+    )
+    if legacy_capacity_bound and capacity_mapping == "unlimited":
+        raise ValueError("storage.use_capacity_bound=true conflicts with capacity_mapping=unlimited")
     storage = StorageConfig(
-        eligibility=_validate_choice(
-            require_string(
-                storage_raw,
-                "eligibility",
-                "storage",
-            ),
-            SUPPORTED_STORAGE_ELIGIBILITY_MODES,
-            "storage.eligibility",
-        ),
-        use_capacity_bound=require_bool(
-            storage_raw,
-            "use_capacity_bound",
-            "storage",
-        ),
+        eligibility=storage_eligibility,
+        use_capacity_bound=capacity_mapping != "unlimited",
+        capacity_mapping=capacity_mapping,
+    )
+    if storage.use_capacity_bound and storage.eligibility != "quantitative":
+        raise ValueError("Capped storage capacity_mapping requires storage.eligibility=quantitative")
+    allowed_sources = {
+        "quantitative": {"NATCARB", "BC_STORAGE_ATLAS"},
+        "qualitative": {"ATLANTIC_COS"},
+        "all_mapped": {"NATCARB", "BC_STORAGE_ATLAS", "ATLANTIC_COS"},
+    }[storage.eligibility]
+    source_names = storage_options.get("sources", sorted(allowed_sources))
+    if not isinstance(source_names, list) or not source_names or any(
+        not isinstance(source, str) for source in source_names
+    ):
+        raise ValueError("storage.sources must be a nonempty list of source names")
+    if len(set(source_names)) != len(source_names):
+        raise ValueError("storage.sources contains duplicate source names")
+    if not set(source_names).issubset(allowed_sources):
+        raise ValueError(f"storage.sources for {storage.eligibility} must be drawn from {sorted(allowed_sources)}")
+    storage = StorageConfig(
+        eligibility=storage.eligibility,
+        use_capacity_bound=storage.use_capacity_bound,
+        capacity_mapping=storage.capacity_mapping,
+        sources=tuple(sorted(source_names)),
     )
 
     polygon_classes = _validate_choices(
@@ -1390,15 +1499,6 @@ def load_geospatial_build_config(
         )
 
     if (
-        not schema.interactive_basemap_selection
-        and schema.basemap_stem is None
-    ):
-        raise ValueError(
-            "schema.basemap_stem is required when "
-            "interactive_basemap_selection is false."
-        )
-
-    if (
         road_connectivity.road_layer
         not in roads.networks
     ):
@@ -1408,6 +1508,7 @@ def load_geospatial_build_config(
         )
 
     return GeospatialBuildConfig(
+        existing_ng_row=load_existing_ng_row(raw.get("existing_ng_row", {})),
         build_id=build_id,
         study_area=study_area,
         basemaps=basemaps,
@@ -1420,6 +1521,12 @@ def load_geospatial_build_config(
         pipeline_impedance=pipeline_impedance,
         gasoline_demand=gasoline_demand,
         source_path=config_path,
+        renewables_enabled=require_bool(raw.get("renewables", {"enabled": False}), "enabled", "renewables"),
+        renewables_config=require_string({"config": "config/renewables/atlite.toml", **raw.get("renewables", {})}, "config", "renewables"),
+        h2_pipeline_costs_config=require_string(
+            {"model_config": "data_files/models/cost_models/transport/h2_pipeline.toml", **raw.get("h2_pipeline_costs", {})},
+            "model_config", "h2_pipeline_costs",
+        ),
     )
 
 
@@ -1487,6 +1594,8 @@ def print_build_config(
         f"{config.storage.use_capacity_bound}"
     )
     print(f"Hydrography enabled:     {config.hydrography.enabled}")
+    print(f"Storage capacity mapping: {config.storage.capacity_mapping}")
+    print(f"Storage sources:          {', '.join(config.storage.sources)}")
     print(f"Hydrography source:      {config.hydrography.source_id}")
     print(
         "Hydrography polygons:    "

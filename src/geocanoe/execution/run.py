@@ -13,7 +13,7 @@ solved ``Output*`` tables for downstream inspection and analysis.
 Inputs
 ------
 data_files/processed/schema/*.sqlite
-temoa/data_files/my_configs/*
+config/temoav4/*.toml
 
 Outputs
 -------
@@ -27,6 +27,7 @@ output_files/{timestamped_run}/
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import json
 import platform
@@ -42,6 +43,9 @@ from geocanoe.analysis.exports import export_output_tables
 from geocanoe.diagnostics.input.database import run_schema_database_checks
 from geocanoe.diagnostics.output.gate import run_output_database_checks
 from geocanoe.diagnostics.renderers import write_json_report
+from geocanoe.execution.temoa_backend import distribution_record, run_temoa
+from geocanoe.execution.temoa_config import configure_nodefile_directory, solver_config_paths
+from geocanoe.execution.provenance import archive_run_configs
 from geocanoe.paths import find_project_root
 from geocanoe.schema.database import update_db_paths
 
@@ -53,8 +57,7 @@ from geocanoe.schema.database import update_db_paths
 
 PROJECT_ROOT = find_project_root()
 
-MAIN_PATH = PROJECT_ROOT / "temoa" / "main.py"
-CONFIG_DIR = PROJECT_ROOT / "temoa" / "data_files" / "my_configs"
+CONFIG_DIR = PROJECT_ROOT / "config" / "temoav4"
 SCHEMA_DIR = PROJECT_ROOT / "data_files" / "processed" / "schema"
 OUTPUT_ROOT = PROJECT_ROOT / "output_files"
 
@@ -169,9 +172,9 @@ def safe_name(path: Path) -> str:
 def validate_required_paths(db_path: Path, config_path: Path) -> None:
     """Validate the filesystem inputs required for a CANOE/TEMOA run.
 
-    The TEMOA entry-point script, selected SQLite database, and selected
-    configuration file are checked before model execution begins. Any missing paths
-    are printed to the console before a ``FileNotFoundError`` is raised.
+    The selected SQLite database and configuration file are checked before model
+    execution begins. Any missing paths are printed to the console before a
+    ``FileNotFoundError`` is raised.
 
     Parameters
     ----------
@@ -187,12 +190,10 @@ def validate_required_paths(db_path: Path, config_path: Path) -> None:
     Raises
     ------
     FileNotFoundError
-        If the TEMOA main script, selected database, or selected configuration file
-        does not exist.
+        If the selected database or configuration file does not exist.
     """
 
     required = {
-        "TEMOA main script": MAIN_PATH,
         "selected SQLite database": db_path,
         "selected config file": config_path,
     }
@@ -227,6 +228,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Run CANOE/TEMOA from an existing encoded SQLite database."
         )
     )
+    parser.add_argument("--no-map", action="store_true",
+                        help="Skip automatic post-solve interactive map generation.")
+    parser.add_argument("--batch-config", type=Path,
+                        help="Batch selection to archive with this run.")
 
     parser.add_argument(
         "--database",
@@ -340,7 +345,7 @@ def resolve_run_inputs(
     if args.config is not None:
         config_path = resolve_project_path(args.config)
     else:
-        config_options = sorted(CONFIG_DIR.glob("*.toml"))
+        config_options = solver_config_paths(CONFIG_DIR)
         config_path = select_file(config_options, "config")
 
     return db_path, config_path
@@ -578,6 +583,26 @@ def extract_objective_from_db(db_path: Path) -> list[dict]:
 # Main run workflow
 # =============================================================================
 
+def generate_output_map(database: Path, output_dir: Path, *, enabled: bool = True) -> dict:
+    """Log map generation separately, retaining a successful solve on map errors."""
+    if not enabled:
+        return {"status": "disabled"}
+    log_path = output_dir / "map_generation.log"
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            with redirect_stdout(log), redirect_stderr(log):
+                from geocanoe.analysis.maps import generate_run_map
+
+                map_path = generate_run_map(output_dir, database)
+    except (Exception, SystemExit) as exc:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\nMap generation failed: {type(exc).__name__}: {exc}\n")
+        print(f"WARNING: Map generation failed; see {log_path.name}: {exc}")
+        return {"status": "failed", "log": str(log_path), "error": str(exc)}
+    print(f"Generated map: {map_path.name}")
+    return {"status": "completed", "log": str(log_path), "interactive_map": file_record(map_path)}
+
+
 def main() -> None:
     """Run CANOE/TEMOA from an existing encoded SQLite schema.
 
@@ -588,13 +613,14 @@ def main() -> None:
     working database for model execution.
 
     An effective configuration is copied into the run directory and updated to
-    reference the working database. TEMOA is executed as a subprocess, with its
-    confirmation prompt suppressed when non-interactive execution is requested.
+    reference the working database. The installed TEMOA v4 package is invoked
+    through its Python API, with confirmation suppressed when non-interactive
+    execution is requested.
 
-    A run manifest records the command, execution mode, environment, Git state,
-    tracked files, input hashes, configuration text, status, return code, and
-    elapsed time. Failed solver runs retain their output directory and working
-    database for inspection before the subprocess exception is re-raised. When
+    A run manifest records the imported backend, execution mode, environment, Git
+    state, tracked files, input hashes, configuration text, status, return code,
+    and elapsed time. Failed solver runs retain their output directory and working
+    database for inspection before the exception is re-raised. When
     diagnostics are enabled, pre-solve findings, post-solve validation, and any
     available failure postmortem are also recorded under the run directory.
 
@@ -613,10 +639,9 @@ def main() -> None:
         If required model, database, or configuration paths are unavailable.
     FileExistsError
         If the generated timestamped output directory already exists.
-    subprocess.CalledProcessError
-        If the TEMOA/CANOE subprocess exits with a nonzero return code.
     RuntimeError
-        If the solved output export does not produce exactly one Excel workbook.
+        If TEMOA is unavailable, the run is cancelled, or the solved output export
+        does not produce exactly one Excel workbook.
     """
 
     args = parse_args()
@@ -629,6 +654,7 @@ def main() -> None:
     db_path, config_path = resolve_run_inputs(args)
 
     validate_required_paths(db_path, config_path)
+    temoa_record = distribution_record()
 
     schema_tag = safe_name(db_path)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -645,12 +671,14 @@ def main() -> None:
     print(f"Config:          {config_path}")
     print(f"Non-interactive: {args.non_interactive}")
     print(f"Diagnostics:     {args.diagnostics}")
+    print(f"TEMOA version:   {temoa_record['version']}")
     print(f"Output:          {output_dir}")
 
     print_header("Preparing run")
     print("Creating effective run config...")
     effective_config_path = output_dir / f"effective_{config_path.name}"
     shutil.copy2(config_path, effective_config_path)
+    configure_nodefile_directory(effective_config_path, output_dir)
 
     print("Archiving immutable input database...")
     shutil.copy2(db_path, input_db_archive)
@@ -668,19 +696,11 @@ def main() -> None:
         create_backup=False,
     )
 
-    command = [
-        sys.executable,
-        str(MAIN_PATH),
-        "--config",
-        str(effective_config_path),
-        "-o",
-        str(output_dir),
-    ]
-
-    if args.non_interactive:
-        command.append("-s")
-
     manifest_path = output_dir / "manifest.json"
+    archived_configs = archive_run_configs(
+        db_path, config_path, output_dir / "configs",
+        batch=resolve_project_path(args.batch_config) if args.batch_config else None,
+    )
 
     manifest = {
         "run": {
@@ -690,18 +710,19 @@ def main() -> None:
             "return_code": None,
             "wall_time_seconds": None,
             "output_dir": str(output_dir),
-            "command": command,
+            "backend": "python-import",
+            "entry_point": "geocanoe.execution.temoa_backend:run_temoa",
         },
         "environment": {
             "python_executable": sys.executable,
             "python_version": sys.version,
             "platform": platform.platform(),
+            "temoa": temoa_record,
         },
         "code": {
             "git": get_git_record(),
             "tracked_files": {
                 "main_run": file_record(Path(__file__).resolve()),
-                "temoa_main": file_record(MAIN_PATH),
             },
         },
         "inputs": {
@@ -714,6 +735,7 @@ def main() -> None:
             "source_config": read_text_file(config_path),
             "effective_config": read_text_file(effective_config_path),
         },
+        "configuration_archive": archived_configs,
         "results": {
             "objectives": [],
         },
@@ -789,20 +811,27 @@ def main() -> None:
             )
 
     print_header("Starting solver")
-    print("Command:")
-    print(" ".join(command))
+    print("Backend: imported TEMOA v4 Python API")
     print("\nTEMOA/CANOE output begins below.\n")
 
     start = time.perf_counter()
 
     try:
-        subprocess.run(command, check=True)
-    except subprocess.CalledProcessError as exc:
+        run_temoa(
+            effective_config_path,
+            output_dir,
+            silent=args.non_interactive,
+        )
+    except Exception as exc:
         elapsed = time.perf_counter() - start
 
         manifest["run"]["status"] = "failed"
-        manifest["run"]["return_code"] = exc.returncode
+        manifest["run"]["return_code"] = 1
         manifest["run"]["wall_time_seconds"] = elapsed
+        manifest["run"]["error"] = {
+            "type": type(exc).__name__,
+            "detail": str(exc),
+        }
 
         if args.diagnostics != "off":
             try:
@@ -826,7 +855,7 @@ def main() -> None:
         write_manifest(manifest_path, manifest)
 
         print_header("Run failed")
-        print(f"Solver exited with return code: {exc.returncode}")
+        print(f"Solver raised {type(exc).__name__}: {exc}")
         print(f"Elapsed time: {elapsed / 60:.2f} minutes")
         print(f"Output directory retained for inspection: {output_dir}")
         print(f"Manifest updated: {manifest_path.name}")
@@ -930,6 +959,16 @@ def main() -> None:
     }
 
     manifest["results"]["objectives"] = extract_objective_from_db(solved_db_archive)
+
+    from geocanoe.analysis.renewables import export_renewable_profiles
+
+    try:
+        manifest["renewable_profiles"] = export_renewable_profiles(solved_db_archive, output_dir)
+    except Exception as exc:
+        print(f"WARNING: Renewable profile export failed: {exc}")
+        manifest["renewable_profiles"] = {"status": "failed", "error": str(exc)}
+
+    manifest["maps"] = generate_output_map(solved_db_archive, output_dir, enabled=not args.no_map)
 
     write_manifest(manifest_path, manifest)
     print(f"Manifest updated: {manifest_path.name}")

@@ -26,7 +26,7 @@ from typing import TypeAlias, cast
 from urllib.error import URLError
 
 import folium
-from branca.element import Figure
+from branca.element import Figure, MacroElement, Template
 from folium.plugins import Fullscreen, MeasureControl
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -41,8 +41,12 @@ from rasterio.errors import RasterioError
 from shapely.geometry import LineString
 from xyzservices import providers
 
+from geocanoe.analysis.pipeline_capacity import (
+    PIPELINE_CAPACITY_SUMMARY_COLUMNS,
+    build_pipeline_capacity_summary,
+)
+from geocanoe.analysis.selection_ui import add_region_selection
 from geocanoe.paths import find_project_root
-from geocanoe.schema import database
 
 # =============================================================================
 # Project import path
@@ -197,11 +201,14 @@ class ModelTables:
         Demand table used to identify and size gasoline demand markers.
     limit_capacity : pd.DataFrame
         Capacity-limit table used to locate available CO2 capture capacity.
+    pipeline_capacity : pd.DataFrame
+        Derived installed pipeline capacity and fractional EoS pipeline counts.
     """
 
     flow_out: pd.DataFrame
     demand: pd.DataFrame
     limit_capacity: pd.DataFrame
+    pipeline_capacity: pd.DataFrame
 
 
 @dataclass
@@ -765,12 +772,36 @@ def infer_geospatial_paths(
 # Data loading and spacing
 # =============================================================================
 
+def _resolve_table_name(table_names: Sequence[str], required_name: str) -> str:
+    """Resolve a table across legacy CamelCase and TEMOA v4 snake_case names."""
+
+    normalized_required = re.sub(r"[^a-z0-9]", "", required_name.casefold())
+    matches = [
+        name
+        for name in table_names
+        if re.sub(r"[^a-z0-9]", "", name.casefold()) == normalized_required
+    ]
+    if not matches:
+        available = ", ".join(sorted(table_names, key=str.casefold))
+        raise KeyError(
+            f"Required table {required_name!r} is missing. "
+            f"Available tables: {available}"
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"Database contains ambiguous variants of {required_name!r}: "
+            f"{sorted(matches, key=str.casefold)}"
+        )
+    return matches[0]
+
+
 def load_model_tables(db_path: Path) -> ModelTables:
     """Load CANOE/TEMOA tables required by the mapping workflow.
 
-    Reads the selected SQLite database into DataFrames and extracts the output
-    flow, demand, and capacity-limit tables used to construct process-point,
-    demand-point, and transport-flow map layers.
+    Reads the output-flow, net-capacity, demand, capacity-limit, and compact EoS
+    curve data used to construct process-point, demand-point, transport-flow,
+    and pseudo-parallel pipeline map layers. Table names are resolved across
+    legacy CamelCase and TEMOA v4 snake_case conventions.
 
     Parameters
     ----------
@@ -785,17 +816,68 @@ def load_model_tables(db_path: Path) -> ModelTables:
     Raises
     ------
     KeyError
-        If the database does not contain ``OutputFlowOut``, ``Demand``, or
-        ``LimitCapacity``.
+        If the database does not contain a recognizable output-flow, demand,
+        or capacity-limit table.
     """
 
-    db_tables = database.sqlite_to_dfs(str(db_path))
+    database_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with sqlite3.connect(database_uri, uri=True) as connection:
+        table_names = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
 
-    return ModelTables(
-        flow_out=db_tables["OutputFlowOut"].copy(),
-        demand=db_tables["Demand"].copy(),
-        limit_capacity=db_tables["LimitCapacity"].copy(),
-    )
+        def read_required_table(required_name: str) -> pd.DataFrame:
+            table_name = _resolve_table_name(table_names, required_name)
+            quoted_name = table_name.replace('"', '""')
+            return pd.read_sql_query(
+                f'SELECT * FROM "{quoted_name}"',
+                connection,
+            )
+
+        def read_optional_table(required_name: str) -> pd.DataFrame | None:
+            try:
+                return read_required_table(required_name)
+            except KeyError:
+                return None
+
+        net_capacity = read_optional_table("OutputNetCapacity")
+        eos_capacity = None
+        try:
+            eos_table = _resolve_table_name(table_names, "CostInvestEos")
+        except KeyError:
+            pass
+        else:
+            quoted_eos = eos_table.replace('"', '""')
+            eos_capacity = pd.read_sql_query(
+                "SELECT tech_or_group, segment, "
+                "MIN(capacity_lower) AS capacity_lower, "
+                "MAX(capacity_upper) AS capacity_upper "
+                f'FROM "{quoted_eos}" '
+                "WHERE tech_or_group LIKE '%_PIPE' "
+                "GROUP BY tech_or_group, segment "
+                "ORDER BY tech_or_group, segment",
+                connection,
+            )
+
+        pipeline_capacity = pd.DataFrame(
+            columns=PIPELINE_CAPACITY_SUMMARY_COLUMNS
+        )
+        if net_capacity is not None and eos_capacity is not None:
+            pipeline_capacity = build_pipeline_capacity_summary(
+                net_capacity,
+                eos_capacity,
+            )
+
+        return ModelTables(
+            flow_out=read_required_table("OutputFlowOut"),
+            demand=read_required_table("Demand"),
+            limit_capacity=read_required_table("LimitCapacity"),
+            pipeline_capacity=pipeline_capacity,
+        )
 
 
 def _load_processed_context_layers(
@@ -1461,19 +1543,30 @@ def build_node_layers(tables: ModelTables, geodata: GeospatialData) -> dict[str,
     co2_cap = co2_cap.groupby("region", as_index=False).agg(flow=("flow", "sum"))
     co2_cap = add_site_coords(co2_cap, geodata.sites, idx_col="region")
 
-    return {
+    layers = {
         "Electricity": (elc_gen, "#0072B2"),
         "H2": (h2_plant, "#009E73"),
         "CO2": (co2_cap, "#777777"),
         "CO2 storage": (co2_storage, "#CC79A7"),
-        "Methanol": (metoh_plant, "#E69F00"),
+        "Methanol": (metoh_plant, "#9467BD"),
         "Gasoline": (gsl_plant, "#D55E00"),
     }
+    for tech, label, color in [
+        ("WIND_GEN", "Electricity wind", "#0072B2"),
+        ("WIND_GEN_T1", "Electricity wind T1", "#56B4E9"),
+        ("WIND_GEN_T2", "Electricity wind T2", "#2986CC"),
+        ("WIND_GEN_T3", "Electricity wind T3", "#0072B2"),
+        ("SOLAR_GEN", "Electricity solar", "#F0E442"),
+    ]:
+        if tech in set(tables.flow_out["tech"]):
+            layers[label] = (slice_with_coords(tables.flow_out, geodata.sites, tech), color)
+    return layers
 
 
 def build_transport_layers(
     flow_out: pd.DataFrame,
     edges: pd.DataFrame,
+    pipeline_capacity: pd.DataFrame | None = None,
 ) -> dict[str, TechStyle]:
     """Build transport-flow layers and plotting styles.
 
@@ -1490,6 +1583,10 @@ def build_transport_layers(
     edges : pd.DataFrame
         Graph-edge table used to map transport pseudo-regions to source and
         target model-region coordinates.
+    pipeline_capacity : pd.DataFrame | None, default=None
+        Derived pipeline capacity summary. When available, its installed
+        capacity and fractional EoS pipeline count are attached to pipeline
+        links for map display.
 
     Returns
     -------
@@ -1499,16 +1596,53 @@ def build_transport_layers(
         width factor.
     """
 
-    h2_pipe = add_from_to_coords(flow_out.loc[flow_out.tech == "H2_PIPE"], edges)
+    def attach_capacity(links: pd.DataFrame) -> pd.DataFrame:
+        if links.empty or pipeline_capacity is None or pipeline_capacity.empty:
+            return links
+
+        metrics = pipeline_capacity.copy()
+        metrics = (
+            metrics.groupby(["region", "tech"], as_index=False, dropna=False)
+            .agg(
+                pipeline_capacity=("capacity", "max"),
+                eos_base_capacity=("eos_base_capacity", "max"),
+                eos_pipeline_count=("eos_pipeline_count", "max"),
+            )
+        )
+        output = links.copy()
+        output["capacity_region"] = output.apply(
+            lambda row: "-".join(
+                sorted([str(row["region_from"]), str(row["region_to"])])
+            ),
+            axis=1,
+        )
+        return output.merge(
+            metrics,
+            left_on=["capacity_region", "tech"],
+            right_on=["region", "tech"],
+            how="left",
+            suffixes=("", "_capacity"),
+            validate="many_to_one",
+        ).drop(columns=["capacity_region", "region_capacity"])
+
+    h2_pipe = attach_capacity(
+        add_from_to_coords(flow_out.loc[flow_out.tech == "H2_PIPE"], edges)
+    )
     h2_truck = add_from_to_coords(flow_out.loc[flow_out.tech == "H2_TRUCK"], edges)
 
-    gsl_pipe = add_from_to_coords(flow_out.loc[flow_out.tech == "GSL_PIPE"], edges)
+    gsl_pipe = attach_capacity(
+        add_from_to_coords(flow_out.loc[flow_out.tech == "GSL_PIPE"], edges)
+    )
     gsl_truck = add_from_to_coords(flow_out.loc[flow_out.tech == "GSL_TRUCK"], edges)
 
-    meth_pipe = add_from_to_coords(flow_out.loc[flow_out.tech == "METOH_PIPE"], edges)
+    meth_pipe = attach_capacity(
+        add_from_to_coords(flow_out.loc[flow_out.tech == "METOH_PIPE"], edges)
+    )
     meth_truck = add_from_to_coords(flow_out.loc[flow_out.tech == "METOH_TRUCK"], edges)
 
-    co2_pipe = add_from_to_coords(flow_out.loc[flow_out.tech == "CO2_PIPE"], edges)
+    co2_pipe = attach_capacity(
+        add_from_to_coords(flow_out.loc[flow_out.tech == "CO2_PIPE"], edges)
+    )
     co2_truck = add_from_to_coords(flow_out.loc[flow_out.tech == "CO2_TRUCK"], edges)
 
     elc_trans = add_from_to_coords(flow_out.loc[flow_out.tech == "ELC_TRANS"], edges)
@@ -1518,8 +1652,8 @@ def build_transport_layers(
         "H2 truck": (h2_truck, "#009E73", "--", 1.0),
         "CO2 pipeline": (co2_pipe, "#777777", "-", 2.5),
         "CO2 truck": (co2_truck, "#777777", "--", 1.0),
-        "Methanol pipeline": (meth_pipe, "#E69F00", "-", 2.5),
-        "Methanol truck": (meth_truck, "#E69F00", "--", 1.0),
+        "Methanol pipeline": (meth_pipe, "#9467BD", "-", 2.5),
+        "Methanol truck": (meth_truck, "#9467BD", "--", 1.0),
         "Gasoline pipeline": (gsl_pipe, "#D55E00", "-", 2.5),
         "Gasoline truck": (gsl_truck, "#D55E00", "--", 1.0),
         "Electricity transmission": (elc_trans, "#0072B2", "-", 2.0),
@@ -1596,7 +1730,11 @@ def build_plot_layers(tables: ModelTables, geodata: GeospatialData) -> PlotLayer
     """
 
     tech_points = build_node_layers(tables, geodata)
-    tech_links = build_transport_layers(tables.flow_out, geodata.edges)
+    tech_links = build_transport_layers(
+        tables.flow_out,
+        geodata.edges,
+        tables.pipeline_capacity,
+    )
     demand_pts, size_demand = build_demand_layer(tables, geodata)
 
     return PlotLayers(
@@ -1771,7 +1909,18 @@ def combined_transport_links(
             print(f"Skipping {display_name}; missing columns: {missing_cols}")
             continue
 
-        layer = links[required_cols].dropna().copy()
+        capacity_cols = [
+            column
+            for column in [
+                "pipeline_capacity",
+                "eos_base_capacity",
+                "eos_pipeline_count",
+            ]
+            if column in links.columns
+        ]
+        layer = links[[*required_cols, *capacity_cols]].dropna(
+            subset=required_cols
+        ).copy()
         layer["flow"] = pd.to_numeric(layer["flow"], errors="coerce")
         layer = layer.loc[layer["flow"] > 0].copy()
         if layer.empty:
@@ -1812,11 +1961,15 @@ def combined_transport_links(
         "lon_to",
         "lat_to",
     ]
-    combined = (
-        combined
-        .groupby(group_cols, as_index=False)
-        .agg(flow=("flow", "sum"))
-    )
+    aggregations: dict[str, tuple[str, str]] = {"flow": ("flow", "sum")}
+    for column in [
+        "pipeline_capacity",
+        "eos_base_capacity",
+        "eos_pipeline_count",
+    ]:
+        if column in combined.columns:
+            aggregations[column] = (column, "max")
+    combined = combined.groupby(group_cols, as_index=False).agg(**aggregations)
 
     tech_order = {
         "Electricity transmission": 0,
@@ -2876,13 +3029,21 @@ def create_folium_base_map(geodata: GeospatialData) -> folium.Map:
         location=[center_lat, center_lon],
         zoom_start=4,
         tiles=None,
-        control_scale=True,
+        control_scale=False,
         prefer_canvas=True,
     )
 
     folium.map.CustomPane('land', z_index=200, pointer_events=False).add_to(model_map)
     folium.map.CustomPane('reference', z_index=225, pointer_events=False).add_to(model_map)
     folium.map.CustomPane('context', z_index=250, pointer_events=False).add_to(model_map)
+
+    scale = MacroElement()
+    scale._template = Template("""
+        {% macro script(this, kwargs) %}
+        L.control.scale({position: 'bottomright'}).addTo({{ this._parent.get_name() }});
+        {% endmacro %}
+    """)
+    model_map.add_child(scale)
 
     model_map.fit_bounds(bounds, padding=(12, 12))
     Fullscreen(position="topright").add_to(model_map)
@@ -3098,7 +3259,7 @@ def add_transport_layers_folium(
                 f"Flow: {format_map_value(row.flow, display_name)} | "
                 f"{_html_escape(row.region_from)} → {_html_escape(row.region_to)}"
             )
-            popup = _popup_table([
+            popup_rows = [
                 ("Layer", row.display_name),
                 ("Technology", row.tech),
                 ("Transport region", row.region),
@@ -3107,7 +3268,23 @@ def add_transport_layers_folium(
                 ("Flow", format_map_value(row.flow, display_name)),
                 ("Parallel layers", int(row.parallel_count)),
                 ("Parallel offset (m)", f"{float(row.offset_m):,.0f}"),
-            ])
+            ]
+            eos_count = getattr(row, "eos_pipeline_count", np.nan)
+            if pd.notna(eos_count):
+                count_text = f"{float(eos_count):.3f}".rstrip("0").rstrip(".")
+                tooltip += f" | EoS pipelines: {count_text}"
+                popup_rows.extend([
+                    (
+                        "Net pipeline capacity",
+                        f"{float(row.pipeline_capacity):,.3f}",
+                    ),
+                    (
+                        "One EoS curve capacity",
+                        f"{float(row.eos_base_capacity):,.3f}",
+                    ),
+                    ("EoS pipeline count", count_text),
+                ])
+            popup = _popup_table(popup_rows)
 
             folium.PolyLine(
                 locations=coordinates,
@@ -3241,7 +3418,8 @@ def add_map_title(model_map: folium.Map, title: str) -> None:
 
     safe_title = _html_escape(title)
     title_html = f"""
-    <div style="position: fixed; top: 10px; left: 50px; z-index: 9999;
+    <div style="position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+                z-index: 9999; max-width: 40vw; text-align: center; pointer-events: none;
                 background: rgba(255,255,255,0.92); border: 1px solid #777;
                 border-radius: 4px; padding: 7px 11px; font-family: Arial,
                 sans-serif; font-size: 14px; font-weight: 600;">
@@ -3259,6 +3437,7 @@ def save_folium_map(
     layers: PlotLayers,
     spacing: PlotSpacing,
     paths: GeospatialPaths,
+    database: Path | None = None,
 ) -> Path:
     """Build and save the embedded-data interactive Folium HTML map."""
 
@@ -3269,6 +3448,9 @@ def save_folium_map(
     add_demand_layer_folium(model_map, layers)
     add_map_legend(model_map, layers, geodata)
     add_map_title(model_map, paths.fig_stem.replace("_", " "))
+    if database is not None:
+        (database.parent / "region_selections").mkdir(parents=True, exist_ok=True)
+        add_region_selection(model_map, geodata.sites, database, fingerprint=paths.fingerprint)
 
     folium.LayerControl(
         position="topright",
@@ -3282,12 +3464,40 @@ def save_folium_map(
 
     print(f"\nSaved interactive Folium map: {output_path}")
     print(f"File size: {output_path.stat().st_size / 1e6:,.1f} MB")
+    if database is not None:
+        print('Open with direct region-selection saving:')
+        print(f'python -m geocanoe.analysis.selections --db "{database.resolve()}" --map "{output_path.resolve()}"')
 
     if FOLIUM_OPEN_BROWSER:
         import webbrowser
         webbrowser.open(output_path.resolve().as_uri())
 
     return output_path
+
+
+def generate_run_map(run_dir: Path, database: Path) -> Path:
+    """Generate a map for an explicit archived run without selection prompts."""
+    project_paths = resolve_project_paths()
+    selected_run = SelectedRun(run_dir=run_dir, db_path=database)
+    return _generate_selected_map(project_paths, selected_run)
+
+
+def _generate_selected_map(project_paths: ProjectPaths, selected_run: SelectedRun) -> Path:
+    """Render the selected run using its schema's geospatial provenance."""
+    geospatial_paths = infer_geospatial_paths(project_paths.data_files, selected_run)
+    tables = load_model_tables(selected_run.db_path)
+    geodata = load_geospatial_data(geospatial_paths)
+    spacing = configure_resolution_aware_spacing(
+        geospatial_paths.basemap_stem, geodata.sites, diagnostic_mode=False,
+    )
+    print_loaded_data_summary(tables, geodata, spacing)
+    layers = build_plot_layers(tables, geodata)
+    print_layer_diagnostics(layers)
+    summarize_parallel_corridors(layers.tech_links, spacing)
+    return save_folium_map(
+        geodata=geodata, layers=layers, spacing=spacing, paths=geospatial_paths,
+        database=selected_run.db_path,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -3300,28 +3510,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     project_paths = resolve_project_paths()
     selected_run = select_run_and_database(project_paths.output_root)
-    geospatial_paths = infer_geospatial_paths(project_paths.data_files, selected_run)
-
-    tables = load_model_tables(selected_run.db_path)
-    geodata = load_geospatial_data(geospatial_paths)
-    spacing = configure_resolution_aware_spacing(
-        geospatial_paths.basemap_stem,
-        geodata.sites,
-        diagnostic_mode=False,
-    )
-
-    print_loaded_data_summary(tables, geodata, spacing)
-
-    layers = build_plot_layers(tables, geodata)
-    print_layer_diagnostics(layers)
-    summarize_parallel_corridors(layers.tech_links, spacing)
-
-    save_folium_map(
-        geodata=geodata,
-        layers=layers,
-        spacing=spacing,
-        paths=geospatial_paths,
-    )
+    _generate_selected_map(project_paths, selected_run)
 
 
 if __name__ == "__main__":

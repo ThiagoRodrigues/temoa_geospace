@@ -1,6 +1,10 @@
 # Global non-spatial model defaults shared by every GeoCANOE Gold build.
 # A selected registry/scenarios/*.toml file may override recognized settings
 # below without changing the Silver evidence layers.
+# For a net-zero/carbon-policy study, explicitly choose a positive storage
+# target OR a positive carbon price in the scenario. Neither is selected here.
+# There is no default percentage or price; 75% is only a current run choice.
+# High carbon prices or targets near 100% can result in long model solve times.
 
 [time]
 
@@ -8,6 +12,17 @@
 # the terminal boundary required by Temoa to calculate a 25-year period length.
 start_year = 2025
 end_year = 2050
+
+[synthetic_gasoline]
+# National minimum share of modeled gasoline demand, in the current common
+# gasoline mass units (equivalent energy share for identical gasoline).
+# Zero imposes no minimum; cities are not individually constrained.
+minimum_national_share = 0.0
+
+[conventional_gasoline]
+# Validated Silver CAD2020/t gasoline prices; delivered US-series proxy.
+# Consumed offline by Gold, with no additional conventional delivery charge.
+silver_config = "config/canoe_fuel/silver.toml"
 
 [finance]
 
@@ -30,12 +45,24 @@ default_loan_rate = 0.03
 # multiply the capacity limit by the model-period duration.
 projection_method = "constant"
 
+# "emissions_price" charges atmospheric releases of facility-origin carbon.
+# "none" preserves the original optional capture/storage representation.
+policy = "none"
+# Currency units must match the other Gold costs (e.g. CAD/t CO2e).
+# Temoa applies period length and discounting; do not multiply this price by years.
+price_per_tonne = 0
+# Optional combustion charge for conventional backup gasoline, t CO2/t gasoline.
+# Zero excludes fallback gasoline from the price; it is still reported as supply.
+fallback_gasoline_emission_factor = 0
+
 [storage]
 
 # Supported storage requirements:
 #   "none"                        - geological storage remains optional;
 #   "minimum_cumulative_activity" - require at least the configured total CO2
 #                                   injection over the whole model period.
+#   "minimum_point_source_fraction" - require a share of included point-source
+#                                     emissions, resolved after graph snapping.
 requirement = "none"
 
 # Tonnes CO2e over the complete [start_year, end_year) model period.
@@ -43,23 +70,9 @@ requirement = "none"
 # dividing it by (end_year - start_year). This must be positive for
 # "minimum_cumulative_activity" and exactly zero for "none".
 minimum_cumulative_activity = 0
-
-[legacy_gasoline]
-
-# Whether a hypothetical existing ("legacy") gasoline supply is available at
-# each demand node. This represents gasoline already available locally (e.g.
-# already in the tank at the point of sale) and is fully decoupled from the
-# CO2-capture / e-fuel synthesis chain (CO2_CAP -> METOH_PLANT -> GSL_PLANT).
-# Disabled by default pending review; do not enable as the default until
-# confirmed.
-enabled = false
-
-# Equivalent years of a node's annual gasoline demand (from demand.csv) assumed
-# already available as existing legacy supply. Gold encodes this as an
-# annual-equivalent LimitActivity upper bound per demand node, dividing by
-# (end_year - start_year) the same way the geological-storage floor is
-# encoded. Must be positive when enabled and exactly 0 when disabled.
-years_of_demand = 0
+# Share of the post-filtering, post-snapping point-source annual emissions (0..1).
+# Used only with requirement = "minimum_point_source_fraction".
+point_source_fraction = 0
 
 [basemap]
 
@@ -82,6 +95,13 @@ resolution = 25
 # entering the model database.
 roads_enabled = true
 pipelines_enabled = true
+# Off by default while transmission costs remain unvalidated; enable explicitly
+# for exploratory scenarios if transmission becomes part of the study scope.
+transmission_enabled = false
+
+# Exclude individual transport technologies in addition to the mode switches.
+# For local H2 supply at synthesis nodes, override with ["H2_PIPE", "H2_TRUCK"].
+disabled_technologies = []
 
 [pipeline_costs]
 
@@ -89,8 +109,26 @@ pipelines_enabled = true
 # pipeline costs. Physical graph distance is always retained unchanged.
 # Supported values:
 #   "none"             - use physical distance for all pipeline costs;
-#   "etl_capex_only"   - weight pipeline CAPEX tables (CostInvest and/or
-#                        ETLSegment) only;
+#   "eos_capex_only"   - weight pipeline CAPEX tables (cost_invest and/or
+#                        cost_invest_eos) only;
 #   "all_km_dependent" - weight pipeline CAPEX tables plus fixed and variable
 #                        OPEX.
 impedance_scope = "none"
+
+# ROW modes: none, no_row_curve (component-derived), multiplier (sensitivity).
+# The multiplier is used only in multiplier mode; savings never stack.
+row_cost_model = "no_row_curve"
+row_capex_multiplier = 0.7
+# override removes other spatial penalties from ROW CAPEX only.
+row_penalty_policy = "retain"
+row_technologies = ["CO2_PIPE", "GSL_PIPE", "H2_PIPE", "METOH_PIPE"]
+
+# Number of complete H2-derived EOS capacity-cost curves available on each
+# corridor for each pipeline technology. A value of 1 preserves the original
+# single-curve representation. Higher values tile the full curve end-to-end,
+# increasing the capacity ceiling without introducing a pipeline-count integer.
+[pipeline_costs.eos_stack_counts]
+CO2_PIPE = 1
+GSL_PIPE = 1
+H2_PIPE = 1
+METOH_PIPE = 1
